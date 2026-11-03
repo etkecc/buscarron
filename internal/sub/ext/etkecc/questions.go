@@ -75,7 +75,6 @@ func (o *order) generateQuestionsTelegramBridge() string {
 	return txt.String()
 }
 
-//nolint:gocognit // TODO
 func (o *order) generateQuestionsServices() string {
 	var txt strings.Builder
 

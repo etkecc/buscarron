@@ -68,6 +68,8 @@ type RoomFeatures struct {
 	MarkAsUnread          bool `json:"mark_as_unread,omitzero"`
 	DeleteChat            bool `json:"delete_chat,omitzero"`
 	DeleteChatForEveryone bool `json:"delete_chat_for_everyone,omitzero"`
+	BlockUser             bool `json:"block_user,omitzero"`
+	ReportSpam            bool `json:"report_spam,omitzero"`
 
 	MessageRequest *MessageRequestFeatures `json:"message_request,omitzero"`
 
@@ -273,7 +275,7 @@ type FileFeatures struct {
 	MaxHeight   int               `json:"max_height,omitzero"`
 	MaxDuration *jsontime.Seconds `json:"max_duration,omitzero"`
 
-	ViewOnce bool `json:"view_once,omitzero"`
+	ViewLimitedTypes []*BeeperViewLimitedMedia `json:"view_limited_types,omitzero"`
 }
 
 func (ff *FileFeatures) GetMimeSupport(inputType string) CapabilitySupportLevel {
@@ -300,6 +302,18 @@ func (ff *FileFeatures) GetMimeSupport(inputType string) CapabilitySupportLevel 
 		return match
 	}
 	return CapLevelRejected
+}
+
+func (ff *FileFeatures) SupportsViewLimitedType(vlt *BeeperViewLimitedMedia) bool {
+	if vlt == nil {
+		return true
+	}
+	for _, supported := range ff.ViewLimitedTypes {
+		if *supported == *vlt {
+			return true
+		}
+	}
+	return false
 }
 
 type hashable interface {
@@ -383,6 +397,8 @@ func (rf *RoomFeatures) Hash() []byte {
 	hashBool(hasher, "mark_as_unread", rf.MarkAsUnread)
 	hashBool(hasher, "delete_chat", rf.DeleteChat)
 	hashBool(hasher, "delete_chat_for_everyone", rf.DeleteChatForEveryone)
+	hashBool(hasher, "block_user", rf.BlockUser)
+	hashBool(hasher, "report_spam", rf.ReportSpam)
 	hashValue(hasher, "message_request", rf.MessageRequest)
 
 	return hasher.Sum(nil)
@@ -413,7 +429,9 @@ func (ff *FileFeatures) Hash() []byte {
 	hashInt(hasher, "max_width", ff.MaxWidth)
 	hashInt(hasher, "max_height", ff.MaxHeight)
 	hashInt(hasher, "max_duration", ff.MaxDuration.Get())
-	hashBool(hasher, "view_once", ff.ViewOnce)
+	for _, vlt := range ff.ViewLimitedTypes {
+		hashValue(hasher, "view_limited_type", vlt)
+	}
 	return hasher.Sum(nil)
 }
 
@@ -424,5 +442,10 @@ func (ff *FileFeatures) Clone() *FileFeatures {
 	clone := *ff
 	clone.MimeTypes = maps.Clone(clone.MimeTypes)
 	clone.MaxDuration = ptr.Clone(clone.MaxDuration)
+	vlt := make([]*BeeperViewLimitedMedia, len(clone.ViewLimitedTypes))
+	for i, v := range clone.ViewLimitedTypes {
+		vlt[i] = ptr.Clone(v)
+	}
+	clone.ViewLimitedTypes = vlt
 	return &clone
 }
