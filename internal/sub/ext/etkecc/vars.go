@@ -495,10 +495,6 @@ func (o *order) varsSynapse() string {
 		txt.WriteString("matrix_synapse_ext_synapse_s3_storage_provider_config_storage_class: STANDARD\n")
 	}
 
-	txt.WriteString("\n# synapse::extensions::shared_secret_auth\n")
-	txt.WriteString("matrix_synapse_ext_password_provider_shared_secret_auth_enabled: yes\n")
-	txt.WriteString("matrix_synapse_ext_password_provider_shared_secret_auth_shared_secret: " + o.encrypt(o.pwgen()) + "\n")
-
 	txt.WriteString(o.varsSynapseCredentials())
 
 	return txt.String()
