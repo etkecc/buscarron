@@ -31,6 +31,7 @@ type allocaMark struct {
 	next int // TLS.allocaNext
 	p    uintptr
 	end  uintptr
+	seq  uintptr // TLS.allocaSeq of the region, see TLSCheckpoint
 }
 
 // alloca implements alloca(3), see allocaChunk.
@@ -96,7 +97,8 @@ func (tls *TLS) allocaMalloc(n Tsize_t) (r uintptr) {
 // AllocaEntry must be called early on function entry when the function calls
 // or may call alloca(3).
 func (tls *TLS) AllocaEntry() {
-	tls.allocaStack = append(tls.allocaStack, allocaMark{len(tls.allocas), tls.allocaNext, tls.allocaP, tls.allocaEnd})
+	tls.allocaSeq++
+	tls.allocaStack = append(tls.allocaStack, allocaMark{len(tls.allocas), tls.allocaNext, tls.allocaP, tls.allocaEnd, tls.allocaSeq})
 }
 
 // AllocaExit must be defer-called on function exit when the function calls or

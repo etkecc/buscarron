@@ -40,8 +40,8 @@ func (o *order) toGP(ctx context.Context, hosts string) error {
 		return fmt.Errorf("disabled")
 	}
 
-	log.Info().Msg("sending to GP")
-	defer log.Info().Msg("sent to GP")
+	log.Info("sending to GP")
+	defer log.Info("sent to GP")
 
 	req := &gpreq{
 		Message: o.domain + " - init",
@@ -63,24 +63,24 @@ func (o *order) toGP(ctx context.Context, hosts string) error {
 		})
 	reqb, err := json.Marshal(req)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to marshal request")
+		log.Error("failed to marshal request", "error", err)
 		return err
 	}
 	r, err := http.NewRequestWithContext(ctx, http.MethodPost, gpURL+"/post", bytes.NewReader(reqb))
 	if err != nil {
-		log.Error().Err(err).Msg("failed to create request")
+		log.Error("failed to create request", "error", err)
 		return err
 	}
 	r.SetBasicAuth(gpUser, gpPass)
 	r.Header.Set("Content-Type", "application/json")
 	resp, err := gpClient.Do(r)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to send request")
+		log.Error("failed to send request", "error", err)
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated {
-		log.Error().Str("status", resp.Status).Msg("failed to send request")
+		log.Error("failed to send request", "status", resp.Status)
 		return errors.New(resp.Status)
 	}
 	return nil

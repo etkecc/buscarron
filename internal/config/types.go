@@ -1,7 +1,7 @@
 package config
 
 import (
-	echobasicauth "github.com/etkecc/go-echo-basic-auth"
+	echobasicauth "github.com/etkecc/go-echo-basic-auth/v2"
 	"maunium.net/go/mautrix/id"
 )
 
@@ -15,6 +15,8 @@ type Config struct {
 	Password string
 	// LogLevel for logger
 	LogLevel string
+	// SentryDSN enables sentry error reporting when set
+	SentryDSN string
 	// NoEncryption disables encryption
 	NoEncryption bool
 	// Port of the web server

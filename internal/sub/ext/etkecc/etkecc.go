@@ -7,19 +7,18 @@ import (
 	"strings"
 	"time"
 
+	apm "github.com/etkecc/go-apm/v2"
 	"github.com/etkecc/go-kit"
 	"github.com/etkecc/go-kit/crypter"
 	"github.com/etkecc/go-pricify"
 	"github.com/etkecc/go-psd"
 	"github.com/mattevans/postmark-go"
-	"github.com/rs/zerolog"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
 	"maunium.net/go/mautrix"
 
 	"github.com/etkecc/buscarron/internal/config"
 	"github.com/etkecc/buscarron/internal/sub/ext/common"
-	"github.com/etkecc/buscarron/internal/utils"
 )
 
 var psdc *psd.Client
@@ -51,16 +50,16 @@ func New(pm EmailSender) *Etkecc {
 	}
 	ext.pricify, _ = pricify.New(context.Background()) //nolint:errcheck // proof-of-concept
 
-	log := zerolog.Ctx(utils.NewContext())
+	log := apm.Log(apm.NewContext())
 	if secret := os.Getenv("ETKE_INV_SECRET"); secret != "" {
 		c, err := crypter.New(secret)
 		if err != nil {
-			log.Warn().Err(err).Msg("encryption secret is invalid, encryption is disabled")
+			log.Warn("encryption secret is invalid, encryption is disabled", "error", err)
 		} else {
 			ext.crypter = c
 		}
 	} else {
-		log.Warn().Msg("encryption secret is not set, encryption is disabled")
+		log.Warn("encryption secret is not set, encryption is disabled")
 	}
 	return ext
 }

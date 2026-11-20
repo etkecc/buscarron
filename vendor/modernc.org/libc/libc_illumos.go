@@ -82,6 +82,20 @@ func (f file) setErr()           { f.state().flags |= fileErr }
 func (f file) clearErr()         { f.state().flags &^= fileErr | fileEOF }
 func (f file) eof() bool         { return f.state().flags&fileEOF != 0 }
 func (f file) setEOF()           { f.state().flags |= fileEOF }
+func (f file) clearEOF()         { f.state().flags &^= fileEOF }
+
+// id returns the address that identifies f, see stdio_unbuffered.go.
+func (f file) id() uintptr { return uintptr(f) }
+
+// sysRead reads up to n bytes into the C memory at p from the descriptor of f.
+func (f file) sysRead(p uintptr, n int) (int, error) {
+	m, err := libcall(&libc_ccgo_read, uintptr(f.fd()), p, uintptr(n))
+	if int64(m) < 0 {
+		return 0, err
+	}
+
+	return int(m), nil
+}
 
 // include/stdio_iso.h: #define stdin (&__iob[0]), stdout and stderr are
 // __iob[1] and __iob[2]. newFile returns them for the three standard
@@ -134,14 +148,6 @@ func X___errno(t *TLS) uintptr {
 		trc("t=%v, (%v:)", t, origin(2))
 	}
 	return t.errnop
-}
-
-// void clearerr(FILE *stream);
-func Xclearerr(t *TLS, stream uintptr) {
-	if __ccgo_strace {
-		trc("t=%v stream=%v, (%v:)", t, stream, origin(2))
-	}
-	file(stream).clearErr()
 }
 
 // int fprintf(FILE *stream, const char *format, ...);
@@ -690,28 +696,6 @@ func Xgetpid(t *TLS) int32 {
 	return int32(os.Getpid())
 }
 
-// int system(const char *command);
-func Xsystem(t *TLS, command uintptr) int32 {
-	if __ccgo_strace {
-		trc("t=%v command=%v, (%v:)", t, command, origin(2))
-	}
-	s := GoString(command)
-	if command == 0 {
-		panic(todo(""))
-	}
-
-	cmd := exec.Command("sh", "-c", s)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	err := cmd.Run()
-	if err != nil {
-		ps := err.(*exec.ExitError)
-		return int32(ps.ExitCode())
-	}
-
-	return 0
-}
-
 // int setvbuf(FILE *stream, char *buf, int mode, size_t size);
 func Xsetvbuf(t *TLS, stream, buf uintptr, mode int32, size types.Size_t) int32 {
 	if __ccgo_strace {
@@ -1045,14 +1029,6 @@ func Xperror(tls *TLS, msg uintptr) {
 	fmt.Fprintf(os.Stderr, "%s\n", GoString(errstr))
 }
 
-// int pclose(FILE *stream);
-func Xpclose(t *TLS, stream uintptr) int32 {
-	if __ccgo_strace {
-		trc("t=%v stream=%v, (%v:)", t, stream, origin(2))
-	}
-	panic(todo(""))
-}
-
 // getaddrinfo, freeaddrinfo and gai_strerror are the system libc's. The musl
 // versions in musl_illumos_amd64.go were translated for the Linux ABI: struct
 // addrinfo has ai_addr and ai_canonname in the opposite order there, and the
@@ -1230,28 +1206,12 @@ func Xfork(t *TLS) int32 {
 
 var emptyStr = [1]byte{}
 
-// char *setlocale(int category, const char *locale);
-func Xsetlocale(t *TLS, category int32, locale uintptr) uintptr {
-	if __ccgo_strace {
-		trc("t=%v category=%v locale=%v, (%v:)", t, category, locale, origin(2))
-	}
-	return uintptr(unsafe.Pointer(&emptyStr)) //TODO
-}
-
 // char *nl_langinfo(nl_item item);
 func Xnl_langinfo(t *TLS, item langinfo.Nl_item) uintptr {
 	if __ccgo_strace {
 		trc("t=%v item=%v, (%v:)", t, item, origin(2))
 	}
 	return uintptr(unsafe.Pointer(&emptyStr)) //TODO
-}
-
-// FILE *popen(const char *command, const char *type);
-func Xpopen(t *TLS, command, type1 uintptr) uintptr {
-	if __ccgo_strace {
-		trc("t=%v type1=%v, (%v:)", t, type1, origin(2))
-	}
-	panic(todo(""))
 }
 
 // char *realpath(const char *path, char *resolved_path);
@@ -1365,39 +1325,6 @@ func Xfflush(t *TLS, stream uintptr) int32 {
 	return 0 //TODO
 }
 
-// size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream);
-func Xfread(t *TLS, ptr uintptr, size, nmemb types.Size_t, stream uintptr) types.Size_t {
-	if __ccgo_strace {
-		trc("t=%v ptr=%v nmemb=%v stream=%v, (%v:)", t, ptr, nmemb, stream, origin(2))
-	}
-	if size == 0 || nmemb == 0 {
-		return 0
-	}
-
-	want := uintptr(size * nmemb)
-	var got uintptr
-	for got < want {
-		m, err := libcall(&libc_ccgo_read, uintptr(file(stream).fd()), ptr+got, want-got)
-		if int64(m) < 0 {
-			if err == errno.EINTR {
-				continue
-			}
-
-			t.setErrno(err)
-			file(stream).setErr()
-			break
-		}
-
-		if m == 0 {
-			file(stream).setEOF()
-			break
-		}
-
-		got += m
-	}
-	return types.Size_t(got) / size
-}
-
 // size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream);
 func Xfwrite(t *TLS, ptr uintptr, size, nmemb types.Size_t, stream uintptr) types.Size_t {
 	if __ccgo_strace {
@@ -1426,14 +1353,6 @@ func Xfwrite(t *TLS, ptr uintptr, size, nmemb types.Size_t, stream uintptr) type
 	return types.Size_t(got) / size
 }
 
-// int fclose(FILE *stream);
-func Xfclose(t *TLS, stream uintptr) int32 {
-	if __ccgo_strace {
-		trc("t=%v stream=%v, (%v:)", t, stream, origin(2))
-	}
-	return file(stream).close(t)
-}
-
 // int fputc(int c, FILE *stream);
 func Xfputc(t *TLS, c int32, stream uintptr) int32 {
 	if __ccgo_strace {
@@ -1447,68 +1366,12 @@ func Xfputc(t *TLS, c int32, stream uintptr) int32 {
 	return int32(byte(c))
 }
 
-// int fseek(FILE *stream, long offset, int whence);
-func Xfseek(t *TLS, stream uintptr, offset long, whence int32) int32 {
-	if __ccgo_strace {
-		trc("t=%v stream=%v offset=%v whence=%v, (%v:)", t, stream, offset, whence, origin(2))
-	}
-	if n := Xlseek(t, int32(file(stream).fd()), types.Off_t(offset), whence); n < 0 {
-		// if dmesgs {
-		// 	dmesg("%v: fd %v, off %#x, whence %v: %v", origin(1), file(stream).fd(), offset, whenceStr(whence), n)
-		// }
-		file(stream).setErr()
-		return -1
-	}
-
-	// if dmesgs {
-	// 	dmesg("%v: fd %v, off %#x, whence %v: ok", origin(1), file(stream).fd(), offset, whenceStr(whence))
-	// }
-	file(stream).state().flags &^= fileEOF
-	ungetcMu.Lock()
-	delete(ungetc, stream)
-	ungetcMu.Unlock()
-	return 0
-}
-
-// long ftell(FILE *stream);
-func Xftell(t *TLS, stream uintptr) long {
-	if __ccgo_strace {
-		trc("t=%v stream=%v, (%v:)", t, stream, origin(2))
-	}
-	n := Xlseek(t, file(stream).fd(), 0, stdio.SEEK_CUR)
-	if n < 0 {
-		file(stream).setErr()
-		return -1
-	}
-
-	// if dmesgs {
-	// 	dmesg("%v: fd %v, n %#x: ok %#x", origin(1), file(stream).fd(), n, long(n))
-	// }
-	return long(n)
-}
-
 // int ferror(FILE *stream);
 func Xferror(t *TLS, stream uintptr) int32 {
 	if __ccgo_strace {
 		trc("t=%v stream=%v, (%v:)", t, stream, origin(2))
 	}
 	return Bool32(file(stream).err())
-}
-
-// int ungetc(int c, FILE *stream);
-func Xungetc(t *TLS, c int32, stream uintptr) int32 {
-	if __ccgo_strace {
-		trc("t=%v c=%v stream=%v, (%v:)", t, c, stream, origin(2))
-	}
-	if c == stdio.EOF {
-		return c
-	}
-
-	ungetcMu.Lock()
-	ungetc[stream] = byte(c)
-	ungetcMu.Unlock()
-	file(stream).state().flags &^= fileEOF
-	return int32(byte(c))
 }
 
 // int fscanf(FILE *stream, const char *format, ...);
@@ -1995,33 +1858,6 @@ func Xposix_fadvise(t *TLS, fd int32, offset, len types.Off_t, advice int32) int
 	return int32(r)
 }
 
-// int fgetc(FILE *stream);
-func Xfgetc(t *TLS, stream uintptr) int32 {
-	if __ccgo_strace {
-		trc("t=%v stream=%v, (%v:)", t, stream, origin(2))
-	}
-	ungetcMu.Lock()
-	c, ok := ungetc[stream]
-	delete(ungetc, stream)
-	ungetcMu.Unlock()
-	if ok {
-		return int32(c)
-	}
-
-	p := t.Alloc(1)
-	defer t.Free(1)
-	switch n, err := libcall(&libc_ccgo_read, uintptr(file(stream).fd()), p, 1); int64(n) {
-	case 1:
-		return int32(*(*byte)(unsafe.Pointer(p)))
-	case 0:
-		file(stream).setEOF()
-	default:
-		t.setErrno(err)
-		file(stream).setErr()
-	}
-	return stdio.EOF
-}
-
 // int getchar(void);
 //
 // <stdio.h> defines getchar as a macro only when _REENTRANT is not defined.
@@ -2243,14 +2079,6 @@ func Xnanosleep(t *TLS, req, rem uintptr) int32 {
 	v := *(*ctime.Timespec)(unsafe.Pointer(req))
 	time.Sleep(time.Second*time.Duration(v.Ftv_sec) + time.Duration(v.Ftv_nsec))
 	return 0
-}
-
-func Xfeof(t *TLS, f uintptr) (r int32) {
-	if __ccgo_strace {
-		trc("t=%v f=%v, (%v:)", t, f, origin(2))
-		defer func() { trc("-> %v", r) }()
-	}
-	return Bool32(file(f).eof())
 }
 
 type byteScanner struct {

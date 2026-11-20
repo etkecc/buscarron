@@ -12,7 +12,7 @@ import (
 
 func (o *order) generateOnboarding(ctx context.Context) {
 	log := o.logger(ctx)
-	log.Info().Msg("generating onboarding")
+	log.Info("generating onboarding")
 
 	var txt strings.Builder
 
@@ -37,7 +37,7 @@ func (o *order) generateOnboarding(ctx context.Context) {
 			ContentLength: int64(len(text)),
 		},
 	)
-	log.Info().Msg("onboarding has been generated")
+	log.Info("onboarding has been generated")
 }
 
 func (o *order) generateOnboardingIntro() string {

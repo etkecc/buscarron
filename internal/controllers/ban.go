@@ -5,9 +5,9 @@ import (
 	"strings"
 
 	"github.com/etkecc/buscarron/internal/metrics"
+	apm "github.com/etkecc/go-apm/v2"
 	lru "github.com/hashicorp/golang-lru/v2"
-	"github.com/labstack/echo/v4"
-	"github.com/rs/zerolog"
+	"github.com/labstack/echo/v5"
 )
 
 type banner struct {
@@ -29,7 +29,7 @@ func NewBanner(size int, banlist []string) *banner {
 }
 
 // Ban by request data
-func (b *banner) Ban(c echo.Context, reason string) {
+func (b *banner) Ban(c *echo.Context, reason string) {
 	for _, exclude := range donotban {
 		if c.Request().URL.Path == exclude {
 			return
@@ -39,26 +39,24 @@ func (b *banner) Ban(c echo.Context, reason string) {
 	b.store.Add(ip, struct{}{})
 	metrics.BanUser(reason, c.Param("name"))
 
-	zerolog.Ctx(c.Request().Context()).
-		Info().
-		Str("method", c.Request().Method).
-		Str("path", c.Request().URL.Path).
-		Str("ip", ip).
-		Msg("has been banned")
+	apm.Log(c.Request().Context()).Info("has been banned",
+		"method", c.Request().Method,
+		"path", c.Request().URL.Path,
+		"ip", ip,
+	)
 }
 
 func (b *banner) Middleware() echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
-		return func(c echo.Context) error {
+		return func(c *echo.Context) error {
 			ip := c.RealIP()
 			if b.store.Contains(c.RealIP()) {
 				metrics.BanRequest()
-				zerolog.Ctx(c.Request().Context()).
-					Debug().
-					Str("method", c.Request().Method).
-					Str("path", c.Request().URL.Path).
-					Str("ip", ip).
-					Msg("banned request attempt")
+				apm.Log(c.Request().Context()).Debug("banned request attempt",
+					"method", c.Request().Method,
+					"path", c.Request().URL.Path,
+					"ip", ip,
+				)
 				return c.NoContent(http.StatusTooManyRequests)
 			}
 			return next(c)

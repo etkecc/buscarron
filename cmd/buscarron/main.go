@@ -3,24 +3,24 @@ package main
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
-	"net/http"
+	"io"
+	"log/slog"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 	"time"
 
+	apm "github.com/etkecc/go-apm/v2"
 	"github.com/etkecc/go-healthchecks/v2"
 	"github.com/etkecc/go-linkpearl"
 	"github.com/etkecc/go-psd"
 	"github.com/etkecc/go-redmine"
 	"github.com/etkecc/go-validator/v2"
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 	_ "github.com/lib/pq"
 	"github.com/rs/zerolog"
-	"github.com/ziflex/lecho/v3"
 	"maunium.net/go/mautrix/event"
 	_ "modernc.org/sqlite"
 
@@ -31,43 +31,122 @@ import (
 	"github.com/etkecc/buscarron/internal/sub"
 	"github.com/etkecc/buscarron/internal/sub/ext/common"
 	"github.com/etkecc/buscarron/internal/sub/ext/etkecc"
-	"github.com/etkecc/buscarron/internal/utils"
 )
 
 var (
 	version = "development"
 	mxb     *bot.Bot
 	rdm     *redmine.Redmine
-	log     *zerolog.Logger
+	log     *slog.Logger
 	hc      *healthchecks.Client
 	e       *echo.Echo
+
+	shutdownSignals = []os.Signal{
+		os.Interrupt, syscall.SIGABRT, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM,
+	}
+)
+
+const (
+	banner              = "#############################"
+	shutdownTimeout     = 5 * time.Second
+	restartDelay        = 10 * time.Second
+	healthcheckInterval = 60 * time.Second
+	healthcheckPingWait = 1 * time.Second
 )
 
 func main() {
-	quit := make(chan struct{})
+	os.Exit(run())
+}
+
+// run starts the bot, serves until a signal or a failure, and returns the process exit code
+func run() (code int) {
 	cfg := config.New()
-	utils.SetLogLevel(cfg.LogLevel)
-	log = zerolog.Ctx(utils.NewContext())
+	log = initLog(cfg)
+	defer apm.Flush()
 
-	defer recovery()
+	ctx, stop := signal.NotifyContext(apm.NewContext(), shutdownSignals...)
+	defer stop()
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer cancelServe()
 
-	log.Info().Msg("#############################")
-	log.Info().Str("version", version).Msg("Buscarron")
-	log.Info().Msg("Matrix: true")
-	log.Info().Msg("HTTP: true")
-	log.Info().Int("count", len(cfg.Forms)).Msg("Forms")
-	log.Info().Msg("#############################")
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error("panic recovered", "panic", fmt.Sprintf("%+v", r))
+			stopServices(1, fmt.Sprintf("panic: %v", r), true)
+			code = 1
+		}
+	}()
 
-	if cfg.Healthchecks.UUID != "" {
-		log.Info().Str("url", cfg.Healthchecks.URL).Str("uuid", cfg.Healthchecks.UUID).Msg("Healthchecks enabled")
-		hc = healthchecks.New(
-			healthchecks.WithBaseURL(cfg.Healthchecks.URL),
-			healthchecks.WithCheckUUID(cfg.Healthchecks.UUID),
-		)
-		hc.Start(strings.NewReader("buscarron is starting"))
-		go hc.Auto(60 * time.Second)
+	initHealthchecks(cfg)
+
+	log.Info(banner)
+	log.Info("Buscarron", "version", version)
+	log.Info("Matrix: true")
+	log.Info("HTTP: true")
+	log.Info("forms", "count", len(cfg.Forms))
+	log.Info(banner)
+
+	initRedmine(cfg)
+	if err := initControllers(cfg); err != nil {
+		log.Error("cannot initialize the HTTP server", "error", err)
+		stopServices(1, "startup failed", false)
+		return 1
+	}
+	if err := initBot(ctx, cfg); err != nil {
+		if ctx.Err() != nil {
+			log.Info("shutting down", "reason", context.Cause(ctx))
+			stopServices(0, "buscarron is shutting down", false)
+			return 0
+		}
+		log.Error("cannot initialize the matrix bot", "error", err)
+		stopServices(1, "startup failed", false)
+		return 1
+	}
+	controllers.SetFormHandlerSender(mxb)
+	go restartBot(ctx)
+
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- echo.StartConfig{
+			Address:         ":" + cfg.Port,
+			HideBanner:      true,
+			GracefulTimeout: shutdownTimeout,
+		}.Start(serveCtx, e)
+	}()
+
+	code = awaitShutdown(ctx, cancelServe, serveErr)
+	log.Info("stopped")
+	return code
+}
+
+func initLog(cfg *config.Config) *slog.Logger {
+	apm.SetName("buscarron")
+	apm.SetLogLevel(cfg.LogLevel)
+	apm.SetSentryDSN(cfg.SentryDSN)
+	logger := apm.Log()
+	slog.SetDefault(logger)
+	return logger
+}
+
+func initHealthchecks(cfg *config.Config) {
+	if cfg.Healthchecks.UUID == "" {
+		return
 	}
 
+	log.Info("healthchecks enabled", "url", cfg.Healthchecks.URL, "uuid", cfg.Healthchecks.UUID)
+	hc = healthchecks.New(
+		healthchecks.WithBaseURL(cfg.Healthchecks.URL),
+		healthchecks.WithCheckUUID(cfg.Healthchecks.UUID),
+		healthchecks.WithErrLog(func(operation string, err error) {
+			log.Warn("healthchecks operation failed", "op", operation, "error", err)
+		}),
+	)
+	apm.SetHealthchecks(hc)
+	hc.Start(strings.NewReader("buscarron is starting"))
+	go hc.Auto(healthcheckInterval)
+}
+
+func initRedmine(cfg *config.Config) {
 	var err error
 	rdm, err = redmine.New(
 		redmine.WithLog(log),
@@ -78,83 +157,18 @@ func main() {
 		redmine.WithWaitingForOperatorStatusID(cfg.Redmine.StatusID),
 	)
 	if err != nil {
-		log.Warn().Err(err).Msg("cannot initialize redmine client")
+		log.Warn("cannot initialize redmine client", "error", err)
 	}
 	if rdm.Enabled() {
-		log.Info().Msg("redmine integration enabled")
+		log.Info("redmine integration enabled")
 	}
-
-	initControllers(cfg, rdm)
-	initShutdown(quit)
-
-	for {
-		if err := initBot(cfg); err != nil {
-			log.Warn().Err(err).Msg("matrix bot startup failed, restarting in 10s...")
-			hc.Fail(strings.NewReader(fmt.Sprintf("matrix bot startup failed: %+v, restarting in 10s...", err)))
-			time.Sleep(10 * time.Second)
-			continue
-		}
-		controllers.SetFormHandlerSender(mxb)
-		break
-	}
-
-	// sometimes homeserver may be down for a few minutes, so we need to restart the service
-	go func() {
-		if !mxb.Enabled() {
-			return
-		}
-		for {
-			log.Info().Msg("starting matrix bot...")
-			if err := mxb.Start(); err != nil {
-				log.Warn().Err(err).Msg("matrix bot failed, restarting in 10s...")
-				hc.Fail(strings.NewReader(fmt.Sprintf("matrix bot failed: %+v, restarting in 10s...", err)))
-			}
-			time.Sleep(10 * time.Second)
-		}
-	}()
-
-	if err := e.Start(":" + cfg.Port); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Panic().Err(err).Msg("http server failed")
-	}
-	<-quit
 }
 
-func initBot(cfg *config.Config) error {
-	if cfg.DB.Dialect == "sqlite3" {
-		cfg.DB.Dialect = "sqlite"
-	}
-	db, err := sql.Open(cfg.DB.Dialect, cfg.DB.DSN)
-	if err != nil {
-		return err
-	}
-	if cfg.DB.Dialect == "sqlite" {
-		db.SetMaxOpenConns(1)
+func initControllers(cfg *config.Config) error {
+	if err := cfg.Metrics.Validate(); err != nil {
+		return fmt.Errorf("invalid metrics auth: %w", err)
 	}
 
-	lp, err := linkpearl.New(&linkpearl.Config{
-		Homeserver: cfg.Homeserver,
-		Login:      cfg.Login,
-		Password:   cfg.Password,
-		DB:         db,
-		Dialect:    cfg.DB.Dialect,
-		Logger:     *log,
-		JoinPermit: func(_ context.Context, e *event.Event) bool {
-			for _, form := range cfg.Forms {
-				if form.RoomID == e.RoomID {
-					return true
-				}
-			}
-			return false
-		},
-	})
-	if err != nil {
-		return err
-	}
-	mxb = bot.New(lp)
-	return nil
-}
-
-func initControllers(cfg *config.Config, rdm *redmine.Redmine) {
 	srl := make(map[string]string)
 	rls := make(map[string]string, len(cfg.Forms))
 	frr := make(map[string]string, len(cfg.Forms))
@@ -202,7 +216,7 @@ func initControllers(cfg *config.Config, rdm *redmine.Redmine) {
 	psdc := psd.NewClient(cfg.PSD.URL, cfg.PSD.Login, cfg.PSD.Password)
 	etkecc.SetPSD(psdc)
 	srvv := validator.New(&validator.Config{
-		Log: func(msg string, args ...any) { log.Info().Msgf(msg, args...) },
+		Log: func(msg string, args ...any) { log.Info(fmt.Sprintf(msg, args...)) },
 		Email: validator.Email{
 			Enforce: true,
 			SMTP:    true,
@@ -223,37 +237,138 @@ func initControllers(cfg *config.Config, rdm *redmine.Redmine) {
 		PSD:           psdc,
 	}
 	e = echo.New()
-	e.Logger = lecho.From(*log)
+	e.Logger = log
 	controllers.ConfigureRouter(e, ccfg)
-	log.Debug().Msg("web server has been configured")
+	log.Debug("web server has been configured")
+	return nil
 }
 
-func initShutdown(quit chan struct{}) {
-	listener := make(chan os.Signal, 1)
-	signal.Notify(listener, os.Interrupt, syscall.SIGABRT, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM)
-	go func() {
-		<-listener
-		defer close(quit)
-
-		e.Shutdown(context.Background()) //nolint:errcheck // we don't care about the error here
-		mxb.Stop()
-		if hc != nil {
-			hc.Shutdown()
-			hc.ExitStatus(0, strings.NewReader("buscarron is shutting down"))
+// initBot creates the matrix bot, retrying until the homeserver answers or the context is canceled
+func initBot(ctx context.Context, cfg *config.Config) error {
+	for {
+		err := newBot(cfg)
+		if err == nil {
+			return nil
 		}
 
-		os.Exit(0)
-	}()
+		log.Warn("matrix bot startup failed, restarting in 10s...", "error", err)
+		hcFail(strings.NewReader(fmt.Sprintf("matrix bot startup failed: %+v, restarting in 10s...", err)))
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(restartDelay):
+		}
+	}
 }
 
-func recovery() {
-	err := recover()
-	// no problem just shutdown
-	if err == nil {
+func newBot(cfg *config.Config) error {
+	if cfg.DB.Dialect == "sqlite3" {
+		cfg.DB.Dialect = "sqlite"
+	}
+	db, err := sql.Open(cfg.DB.Dialect, cfg.DB.DSN)
+	if err != nil {
+		return err
+	}
+	// workaround for sqlite's SQLITE_BUSY
+	if cfg.DB.Dialect == "sqlite" {
+		db.SetMaxOpenConns(1)
+	}
+
+	lp, err := linkpearl.New(&linkpearl.Config{
+		Homeserver: cfg.Homeserver,
+		Login:      cfg.Login,
+		Password:   cfg.Password,
+		DB:         db,
+		Dialect:    cfg.DB.Dialect,
+		Logger:     matrixLogger(cfg.LogLevel),
+		JoinPermit: func(_ context.Context, e *event.Event) bool {
+			for _, form := range cfg.Forms {
+				if form.RoomID == e.RoomID {
+					return true
+				}
+			}
+			return false
+		},
+	})
+	if err != nil {
+		return err
+	}
+	mxb = bot.New(lp)
+	return nil
+}
+
+// matrixLogger builds the zerolog logger linkpearl takes: it has no slog support, and a zero one is silent
+func matrixLogger(level string) zerolog.Logger {
+	lvl, err := zerolog.ParseLevel(level)
+	if err != nil {
+		lvl = zerolog.InfoLevel
+	}
+	console := zerolog.ConsoleWriter{Out: os.Stdout, PartsExclude: []string{zerolog.TimestampFieldName}}
+	return zerolog.New(console).Level(lvl).With().Timestamp().Caller().Logger()
+}
+
+// restartBot keeps the matrix sync loop alive for as long as the service runs
+func restartBot(ctx context.Context) {
+	if !mxb.Enabled() {
 		return
 	}
 
+	for {
+		log.Info("starting matrix bot...")
+		if err := mxb.Start(); err != nil {
+			log.Warn("matrix bot failed, restarting in 10s...", "error", err)
+			hcFail(strings.NewReader(fmt.Sprintf("matrix bot failed: %+v, restarting in 10s...", err)))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(restartDelay):
+		}
+	}
+}
+
+// awaitShutdown waits for a signal or a listener failure, then stops the HTTP server and the rest
+func awaitShutdown(ctx context.Context, cancelServe context.CancelFunc, serveErr <-chan error) int {
+	code := 0
+	serveDone := false
+	select {
+	case <-ctx.Done():
+		log.Info("shutting down", "reason", context.Cause(ctx))
+	case err := <-serveErr:
+		serveDone = true
+		if err != nil {
+			log.Error("http server failed", "error", err)
+			code = 1
+		}
+	}
+
+	cancelServe()
+	if !serveDone {
+		if err := <-serveErr; err != nil {
+			log.Error("http server shutdown failed", "error", err)
+			code = 1
+		}
+	}
+	stopServices(code, "buscarron is shutting down", true)
+	return code
+}
+
+// stopServices stops everything that outlives the HTTP server and reports the exit status to healthchecks
+func stopServices(exitCode int, reason string, stopBot bool) {
+	if stopBot && mxb != nil {
+		mxb.Stop()
+	}
 	if hc != nil {
-		hc.ExitStatus(1, strings.NewReader(fmt.Sprintf("panic: %+v", err)))
+		// ExitStatus is asynchronous and Shutdown cancels in-flight pings, so let the exit status leave first
+		hc.ExitStatus(exitCode, strings.NewReader(reason))
+		time.Sleep(healthcheckPingWait)
+		hc.Shutdown()
+	}
+}
+
+// hcFail reports a failure to healthchecks, which is disabled when no check UUID is configured
+func hcFail(body io.Reader) {
+	if hc != nil {
+		hc.Fail(body)
 	}
 }

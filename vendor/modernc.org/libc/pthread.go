@@ -53,6 +53,8 @@ type TLS struct {
 	ID                 int32
 	reentryGuard       int32 // memgrind
 	stackHeaderBalance int32
+
+	allocaSeq uintptr // numbers the alloca regions, see TLSCheckpoint
 }
 
 var errno0 int32 // Temp errno for NewTLS

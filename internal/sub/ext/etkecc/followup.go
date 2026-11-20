@@ -40,7 +40,7 @@ the [etke.cc](https://etke.cc) team`
 
 func (o *order) generateFollowup(ctx context.Context, questions, delegation, dns string, countQ int) {
 	log := o.logger(ctx)
-	log.Info().Msg("generating followup")
+	log.Info("generating followup")
 
 	var txt strings.Builder
 	txt.WriteString(followupHeader)
@@ -103,7 +103,7 @@ func (o *order) generateFollowup(ctx context.Context, questions, delegation, dns
 			ContentLength: int64(len(fileBody)),
 		},
 	)
-	log.Info().Msg("followup has been generated")
+	log.Info("followup has been generated")
 }
 
 func (o *order) sendFollowup(ctx context.Context) {
@@ -113,7 +113,7 @@ func (o *order) sendFollowup(ctx context.Context) {
 	}
 
 	log := o.logger(ctx)
-	log.Info().Msg("sending followup")
+	log.Info("sending followup")
 
 	req := &postmark.Email{
 		To:            o.get("email"),
@@ -124,7 +124,7 @@ func (o *order) sendFollowup(ctx context.Context) {
 		HTMLBody:      o.followup.FormattedBody,
 	}
 	if err := o.pm.Send(ctx, req); err != nil {
-		log.Error().Err(err).Msg("cannot send followup")
+		log.Error("cannot send followup", "error", err)
 	}
-	log.Info().Msg("followup has been sent")
+	log.Info("followup has been sent")
 }

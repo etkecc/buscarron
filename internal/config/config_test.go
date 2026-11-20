@@ -15,6 +15,7 @@ type ConfigSuite struct {
 var values = map[string]string{
 	"BUSCARRON_LOGLEVEL": "TRACE",
 	"BUSCARRON_PORT":     "12345",
+	"BUSCARRON_SENTRY":   "https://key@sentry.example.com/1",
 
 	"BUSCARRON_HOMESERVER": "https://example.com",
 	"BUSCARRON_LOGIN":      "@test:example.com",
@@ -66,6 +67,7 @@ func (s *ConfigSuite) TestNew() {
 	form2 := config.Forms["test2"]
 
 	s.Equal("TRACE", config.LogLevel)
+	s.Equal("https://key@sentry.example.com/1", config.SentryDSN)
 	s.Equal("12345", config.Port)
 	s.Equal("https://example.com", config.Homeserver)
 	s.Equal("@test:example.com", config.Login)

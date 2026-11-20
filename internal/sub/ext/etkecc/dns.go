@@ -9,9 +9,9 @@ import (
 
 func (o *order) generateDNSInstructions(ctx context.Context) string {
 	log := o.logger(ctx)
-	log.Info().Msg("generating DNS instructions")
+	log.Info("generating DNS instructions")
 	if o.subdomain || o.hosting != "" {
-		log.Info().Msg("skipping DNS instructions for subdomain or hosting")
+		log.Info("skipping DNS instructions for subdomain or hosting")
 		return ""
 	}
 
@@ -34,7 +34,7 @@ func (o *order) generateDNSInstructions(ctx context.Context) string {
 		txt.WriteString("- " + strings.Join(parts, "\t") + "\n")
 	}
 
-	log.Info().Msg("DNS instructions have been generated")
+	log.Info("DNS instructions have been generated")
 	return txt.String()
 }
 

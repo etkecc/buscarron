@@ -5,14 +5,12 @@ import (
 	"fmt"
 	"sync"
 
+	apm "github.com/etkecc/go-apm/v2"
 	"github.com/etkecc/go-kit"
-	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/format"
 	"maunium.net/go/mautrix/id"
-
-	"github.com/etkecc/buscarron/internal/utils"
 )
 
 // Bot represents matrix bot
@@ -35,11 +33,11 @@ func (b *Bot) Enabled() bool {
 
 // Error message to the log and matrix room
 func (b *Bot) Error(ctx context.Context, roomID id.RoomID, message string, args ...any) {
-	log := zerolog.Ctx(ctx)
-	log.Error().Msgf(message, args...)
+	log := apm.Log(ctx)
+	log.Error(fmt.Sprintf(message, args...))
 
 	if !b.Enabled() {
-		log.Warn().Msg("bot is disabled, cannot send error message to the room")
+		log.Warn("bot is disabled, cannot send error message to the room")
 		return
 	}
 
@@ -50,7 +48,7 @@ func (b *Bot) Error(ctx context.Context, roomID id.RoomID, message string, args 
 
 	_, err := b.lp.Send(ctx, roomID, &content)
 	if err != nil {
-		log.Error().Err(err).Str("roomID", roomID.String()).Msg("cannot send error message")
+		log.Error("cannot send error message", "error", err, "roomID", roomID.String())
 	}
 }
 
@@ -58,9 +56,9 @@ func (b *Bot) Error(ctx context.Context, roomID id.RoomID, message string, args 
 //
 //nolint:unparam // return value is used, but called from interfaces
 func (b *Bot) Send(ctx context.Context, roomID id.RoomID, message string, attributes map[string]any) id.EventID {
-	log := zerolog.Ctx(ctx)
+	log := apm.Log(ctx)
 	if !b.Enabled() {
-		log.Warn().Msg("bot is disabled, cannot send message to the room")
+		log.Warn("bot is disabled, cannot send message to the room")
 		return ""
 	}
 
@@ -74,16 +72,16 @@ func (b *Bot) Send(ctx context.Context, roomID id.RoomID, message string, attrib
 	defer b.mu.Unlock()
 	eventID, err := b.lp.Send(ctx, roomID, &content)
 	if err != nil {
-		log.Error().Err(err).Str("roomID", roomID.String()).Msg("cannot send message")
+		log.Error("cannot send message", "error", err, "roomID", roomID.String())
 	}
 	return eventID
 }
 
 // SendFile for the room
 func (b *Bot) SendFile(ctx context.Context, roomID id.RoomID, file *mautrix.ReqUploadMedia, relations ...*event.RelatesTo) {
-	log := zerolog.Ctx(ctx)
+	log := apm.Log(ctx)
 	if !b.Enabled() {
-		log.Warn().Msg("bot is disabled, cannot send file to the room")
+		log.Warn("bot is disabled, cannot send file to the room")
 		return
 	}
 
@@ -98,10 +96,10 @@ func (b *Bot) SendFile(ctx context.Context, roomID id.RoomID, file *mautrix.ReqU
 
 // Start performs matrix /sync
 func (b *Bot) Start() error {
-	ctx := utils.NewContext()
-	log := zerolog.Ctx(ctx)
+	ctx := apm.NewContext()
+	log := apm.Log(ctx)
 	if !b.Enabled() {
-		log.Warn().Msg("bot is disabled, cannot start it")
+		log.Warn("bot is disabled, cannot start it")
 		return nil
 	}
 
@@ -110,10 +108,10 @@ func (b *Bot) Start() error {
 
 // Stop the bot
 func (b *Bot) Stop() {
-	ctx := utils.NewContext()
-	log := zerolog.Ctx(ctx)
+	ctx := apm.NewContext()
+	log := apm.Log(ctx)
 	if !b.Enabled() {
-		log.Warn().Msg("bot is disabled, cannot stop it")
+		log.Warn("bot is disabled, cannot stop it")
 		return
 	}
 

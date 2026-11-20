@@ -7,7 +7,7 @@ import (
 
 	"github.com/etkecc/buscarron/internal/utils"
 	"github.com/etkecc/go-psd"
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 	"golang.org/x/net/idna"
 )
 
@@ -42,7 +42,7 @@ func NewValidator(v domainValidator, psdc *psd.Client) *validator {
 
 // Handler returns an echo handler function for domain and email validation
 func (v *validator) Handler() echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		if c.QueryParam("domain") != "" {
 			return v.domainHander(c)
 		}
@@ -56,7 +56,7 @@ func (v *validator) Handler() echo.HandlerFunc {
 }
 
 // domainHander is a handler for domain validation (GET requests, JSON response)
-func (v *validator) domainHander(c echo.Context) error {
+func (v *validator) domainHander(c *echo.Context) error {
 	resp := map[string]any{"base": "", "taken": false}
 	domain := utils.Sanitize(c.Request().URL.Query().Get("domain"))
 	if domain == "" {
@@ -102,24 +102,24 @@ func (v *validator) domainHander(c echo.Context) error {
 }
 
 // emailHandler is a handler for email validation (GET requests, no body response)
-func (v *validator) emailHandler(c echo.Context) error {
+func (v *validator) emailHandler(c *echo.Context) error {
 	email := utils.Sanitize(strings.ToLower(strings.TrimSpace(c.QueryParam("email"))))
 	if email == "" {
 		return c.NoContent(http.StatusNoContent)
 	}
-	c.Logger().Infof("validating email %q", email)
+	c.Logger().Info("validating email", "email", email)
 	if valid, cached := utils.GetCachedValidation("email-" + email); cached {
-		c.Logger().Infof("email %q is valid=%t (cached)", email, valid)
+		c.Logger().Info("email is valid", "email", email, "valid", valid, "cached", true)
 		return c.NoContent(http.StatusNoContent)
 	}
 
 	if !v.v.Email(email, "") {
-		c.Logger().Infof("email %q is valid=%t (check)", email, false)
+		c.Logger().Info("email is valid", "email", email, "valid", false, "cached", false)
 		utils.SetCachedValidation("email-"+email, false)
 		return c.NoContent(http.StatusNoContent)
 	}
 
-	c.Logger().Infof("email %q is valid=%t (check)", email, true)
+	c.Logger().Info("email is valid", "email", email, "valid", true, "cached", false)
 	utils.SetCachedValidation("email-"+email, true)
 	return c.NoContent(http.StatusNoContent)
 }

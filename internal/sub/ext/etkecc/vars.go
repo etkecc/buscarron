@@ -14,7 +14,7 @@ import (
 
 func (o *order) vars(ctx context.Context) {
 	log := o.logger(ctx)
-	log.Info().Msg("generating vars")
+	log.Info("generating vars")
 
 	var txt strings.Builder
 
@@ -94,7 +94,7 @@ func (o *order) vars(ctx context.Context) {
 		ContentType:   "text/yaml",
 		ContentLength: int64(len(text)),
 	})
-	log.Info().Msg("vars have been generated")
+	log.Info("vars have been generated")
 }
 
 func (o *order) varsEtke() string {

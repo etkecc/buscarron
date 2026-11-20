@@ -2,16 +2,17 @@ package etkecc
 
 import (
 	"context"
+	"log/slog"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	apm "github.com/etkecc/go-apm/v2"
 	"github.com/etkecc/go-kit"
 	"github.com/etkecc/go-kit/crypter"
 	"github.com/etkecc/go-pricify"
-	"github.com/rs/zerolog"
 	"golang.org/x/text/cases"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/event"
@@ -49,17 +50,14 @@ type order struct {
 
 var preprocessFields = []string{"email", "domain", "username"}
 
-func (o *order) logger(ctx context.Context) zerolog.Logger {
-	return zerolog.Ctx(ctx).With().
-		Str("domain", o.data["domain"]).
-		Str("email", o.data["email"]).
-		Logger()
+func (o *order) logger(ctx context.Context) *slog.Logger {
+	return apm.Log(ctx).With("domain", o.data["domain"], "email", o.data["email"])
 }
 
 // execute converts order to special message and files
 func (o *order) execute(ctx context.Context) (htmlResponse, matrixMessage string, files []*mautrix.ReqUploadMedia) {
 	log := o.logger(ctx)
-	log.Info().Msg("starting order execution")
+	log.Info("starting order execution")
 	o.preprocess(ctx)
 	o.vars(ctx)
 	o.generateOnboarding(ctx)
@@ -106,7 +104,7 @@ func (o *order) execute(ctx context.Context) (htmlResponse, matrixMessage string
 	}
 	o.txt.WriteString("\n\n")
 
-	log.Info().Msg("order has been executed")
+	log.Info("order has been executed")
 	return o.response, o.txt.String(), o.files
 }
 
@@ -146,7 +144,7 @@ func (o *order) getHostingSize() string {
 // preprocess data
 func (o *order) preprocess(ctx context.Context) {
 	log := o.logger(ctx)
-	log.Info().Msg("preprocessing order")
+	log.Info("preprocessing order")
 	for _, key := range preprocessFields {
 		o.data[key] = strings.ReplaceAll(o.data[key], " ", "")
 		o.data[key] = utils.Sanitize(strings.TrimSpace(strings.ToLower(o.data[key])))
@@ -171,7 +169,7 @@ func (o *order) preprocess(ctx context.Context) {
 		delete(o.data, "ssh-port")
 		location := strings.TrimSpace(strings.ToLower(o.get("turnkey-location")))
 		if !slices.Contains(locations, location) {
-			log.Error().Str("location", location).Msg("invalid location")
+			log.Error("invalid location", "location", location)
 			location = "fsn1"
 		}
 		o.location = location
@@ -196,7 +194,7 @@ func (o *order) preprocess(ctx context.Context) {
 
 func (o *order) preprocessSMTP(ctx context.Context) {
 	log := o.logger(ctx)
-	log.Info().Msg("preprocessing smtp")
+	log.Info("preprocessing smtp")
 	smtp := map[string]string{}
 	if o.has("service-email") {
 		smtp["host"] = "smtp.migadu.com"
@@ -220,7 +218,7 @@ func (o *order) preprocessSMTP(ctx context.Context) {
 
 func (o *order) preprocessS3(ctx context.Context) {
 	log := o.logger(ctx)
-	log.Info().Msg("preprocessing s3")
+	log.Info("preprocessing s3")
 	// synapse needs https://host.url
 	if o.has("synapse-s3-endpoint") {
 		endpointURL, err := url.Parse(o.get("synapse-s3-endpoint"))
@@ -249,15 +247,15 @@ func (o *order) preprocessS3(ctx context.Context) {
 
 func (o *order) preprocessPrice(ctx context.Context) {
 	log := o.logger(ctx)
-	log.Info().Msg("preprocessing price")
+	log.Info("preprocessing price")
 	if o.test {
 		o.price = len(o.data)
-		log.Info().Msg("price has been preprocessed (test)")
+		log.Info("price has been preprocessed (test)")
 		return
 	}
 
 	if o.pd == nil {
-		log.Warn().Msg("price data is nil")
+		log.Warn("price data is nil")
 		return
 	}
 
@@ -266,7 +264,7 @@ func (o *order) preprocessPrice(ctx context.Context) {
 
 func (o *order) preprocessSSH(ctx context.Context) {
 	log := o.logger(ctx)
-	log.Info().Msg("preprocessing ssh")
+	log.Info("preprocessing ssh")
 	pub, priv := o.keygenWithPassphrase()
 	pub = strings.TrimSpace(pub) + " etke.cc"
 	privName := "sshkey.priv"

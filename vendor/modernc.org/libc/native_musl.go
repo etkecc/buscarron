@@ -9,6 +9,7 @@ package libc // import "modernc.org/libc"
 import (
 	"math"
 	"math/bits"
+	"runtime"
 	"unsafe"
 )
 
@@ -166,10 +167,17 @@ func fmaFiniteNonzero(x float64) bool {
 // rounded square root in integer arithmetic. math.Sqrt is correctly rounded
 // too and compiles to the instruction. Like the translated original it makes
 // no signal check.
+//
+// A negative or NaN x takes musl's __math_invalid path. The instruction makes
+// the same NaN, but with GO386=softfloat math.Sqrt is the pure Go one, which
+// returns math.NaN() or x itself instead.
 func Xsqrt(tls *TLS, x float64) (r float64) {
 	if __ccgo_strace {
 		trc("tls=%v x=%v, (%v:)", tls, x, origin(2))
 		defer func() { trc("-> %v", r) }()
+	}
+	if !(x >= 0) {
+		return (x - x) / (x - x)
 	}
 	return math.Sqrt(x)
 }
@@ -195,11 +203,32 @@ func Xqsort(tls *TLS, base uintptr, nel Tsize_t, width Tsize_t, __ccgo_fp_cmp Tc
 }
 
 // size_t strcspn(const char *s, const char *c);
+//
+// A reject set of one or two bytes, as in sqlite's LIKE and GLOB matcher, is
+// scanned for a word at a time without building the set.
 func Xstrcspn(tls *TLS, s uintptr, c uintptr) (r Tsize_t) {
 	if __ccgo_strace {
 		trc("tls=%v s=%v c=%v, (%v:)", tls, s, c, origin(2))
 		defer func() { trc("-> %v", r) }()
 	}
+	if c0 := *(*byte)(unsafe.Pointer(c)); c0 != 0 {
+		short := true
+		switch c1 := *(*byte)(unsafe.Pointer(c + 1)); {
+		case c1 == 0:
+			r = strcspn2(s, c0, c0)
+		case *(*byte)(unsafe.Pointer(c + 2)) == 0:
+			r = strcspn2(s, c0, c1)
+		default:
+			short = false
+		}
+		if short {
+			if tls.checkSignals {
+				tls.checkSignal()
+			}
+			return r
+		}
+	}
+
 	// Native words rather than uint64 so that the 32-bit targets do
 	// not pay for 64-bit shifts on every byte.
 	var set [256 / bits.UintSize]uint
@@ -219,5 +248,38 @@ func Xstrcspn(tls *TLS, s uintptr, c uintptr) (r Tsize_t) {
 			}
 			return r
 		}
+	}
+}
+
+// strcspn2 returns the length of the initial part of the string s that holds
+// neither c0 nor c1. Like strlenWords it reads aligned native words, which
+// cannot cross a page boundary, so it touches only pages the string occupies.
+func strcspn2(s uintptr, c0, c1 byte) Tsize_t {
+	p := s
+	for ; p%strlenWordSize != 0; p++ {
+		if ch := *(*byte)(unsafe.Pointer(p)); ch == 0 || ch == c0 || ch == c1 {
+			return Tsize_t(p - s)
+		}
+	}
+	r0, r1 := strlenLowOnes*uint(c0), strlenLowOnes*uint(c1)
+	for {
+		x := *(*uint)(unsafe.Pointer(p))
+		y, z := x^r0, x^r1
+		// The lowest byte flagged is the first that matches: a borrow can
+		// flag bytes only above a matching one.
+		if m := ((x-strlenLowOnes)&^x | (y-strlenLowOnes)&^y | (z-strlenLowOnes)&^z) & strlenHighBits; m != 0 {
+			if runtime.GOARCH != "s390x" { // little-endian
+				return Tsize_t(p - s + uintptr(bits.TrailingZeros(m)/8))
+			}
+
+			break
+		}
+		p += strlenWordSize
+	}
+	for {
+		if ch := *(*byte)(unsafe.Pointer(p)); ch == 0 || ch == c0 || ch == c1 {
+			return Tsize_t(p - s)
+		}
+		p++
 	}
 }

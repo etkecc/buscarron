@@ -1,7 +1,7 @@
 package config
 
 import (
-	echobasicauth "github.com/etkecc/go-echo-basic-auth"
+	echobasicauth "github.com/etkecc/go-echo-basic-auth/v2"
 	"github.com/etkecc/go-env"
 	"maunium.net/go/mautrix/id"
 )
@@ -27,8 +27,9 @@ func New() *Config {
 			TrackerID: env.Int("redmine.trackerid"),
 			StatusID:  env.Int("redmine.statusid"),
 		},
-		LogLevel: env.String("loglevel", defaultConfig.LogLevel),
-		Port:     env.String("port", defaultConfig.Port),
+		LogLevel:  env.String("loglevel", defaultConfig.LogLevel),
+		SentryDSN: env.String("sentry"),
+		Port:      env.String("port", defaultConfig.Port),
 		Metrics: &echobasicauth.Auth{
 			Login:    env.String("metrics.login"),
 			Password: env.String("metrics.password"),

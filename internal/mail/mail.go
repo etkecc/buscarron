@@ -3,8 +3,8 @@ package mail //nolint:var-naming // Package mail provides a client to send mail 
 import (
 	"context"
 
+	apm "github.com/etkecc/go-apm/v2"
 	"github.com/mattevans/postmark-go"
-	"github.com/rs/zerolog"
 )
 
 // Sender is a mail transport
@@ -34,16 +34,16 @@ func New(from, replyto string, sender Sender) *Client {
 
 // Send sends the email
 func (c *Client) Send(ctx context.Context, req *postmark.Email) error {
-	log := zerolog.Ctx(ctx)
+	log := apm.Log(ctx)
 
 	req.From = c.from
 	req.ReplyTo = c.replyto
 
 	if err := c.sender.Send(ctx, req); err != nil {
-		log.Error().Err(err).Msg("cannot send email")
+		log.Error("cannot send email", "error", err)
 		return err
 	}
 
-	log.Debug().Str("subject", req.Subject).Str("to", req.To).Msg("email has been sent")
+	log.Debug("email has been sent", "subject", req.Subject, "to", req.To)
 	return nil
 }
