@@ -9,8 +9,11 @@
 package libc // import "modernc.org/libc"
 
 import (
+	"bufio"
 	"io"
+	"math/rand/v2"
 	"runtime"
+	"strconv"
 	"sync"
 	"unsafe"
 
@@ -431,4 +434,136 @@ func reopenPath(fd int, path string, flags int) error {
 		return err
 	}
 	return nil
+}
+
+// int fscanf(FILE *stream, const char *format, ...);
+func Xfscanf(t *TLS, stream, format, va uintptr) int32 {
+	if __ccgo_strace {
+		trc("t=%v stream=%v format=%v va=%v, (%v:)", t, stream, format, va, origin(2))
+	}
+	return scanf(&byteScanner{t: t, stream: stream}, format, va)
+}
+
+// byteScanner reads a stream for scanf. UnreadByte pushes the last byte read
+// back with ungetc, so scanf leaves the stream at the first byte it did not
+// use.
+type byteScanner struct {
+	t      *TLS
+	stream uintptr
+
+	last byte
+	ok   bool // last holds a byte read and not yet pushed back
+}
+
+func (s *byteScanner) ReadByte() (byte, error) {
+	c := Xfgetc(s.t, s.stream)
+	if c < 0 {
+		s.ok = false
+		return 0, io.EOF
+	}
+
+	s.last = byte(c)
+	s.ok = true
+	return byte(c), nil
+}
+
+func (s *byteScanner) UnreadByte() error {
+	if !s.ok {
+		return bufio.ErrInvalidUnreadByte
+	}
+
+	s.ok = false
+	Xungetc(s.t, int32(s.last), s.stream)
+	return nil
+}
+
+// tmpnamBuf is the static buffer tmpnam uses when its argument is NULL.
+// L_tmpnam is at least 25 on these ports, more than the names need.
+var tmpnamBuf [20]byte
+
+// char *tmpnam(char *s);
+//
+// tmpnam makes names as musl does: /tmp/tmpnam_ and six random letters and
+// digits. It returns the first name that does not exist, written to s or, if s
+// is NULL, to a static buffer. It returns NULL if 100 names all exist.
+func Xtmpnam(t *TLS, s uintptr) (r uintptr) {
+	if __ccgo_strace {
+		trc("t=%v s=%v, (%v:)", t, s, origin(2))
+		defer func() { trc("-> %v", r) }()
+	}
+	const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	name := []byte("/tmp/tmpnam_XXXXXX\x00")
+	for range 100 {
+		for i := len(name) - 7; i < len(name)-1; i++ {
+			name[i] = chars[rand.IntN(len(chars))]
+		}
+		var st unix.Stat_t
+		if err := unix.Lstat(string(name[:len(name)-1]), &st); err != unix.ENOENT {
+			continue
+		}
+
+		if s == 0 {
+			s = uintptr(unsafe.Pointer(&tmpnamBuf[0]))
+		}
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(s)), len(name)), name)
+		return s
+	}
+	return 0
+}
+
+// strerrorBuf is the static buffer strerror returns. C lets strerror share it
+// between threads; strerror_r does not use it.
+var strerrorBuf [128]byte
+
+// char *strerror(int errnum);
+func Xstrerror(t *TLS, errnum int32) uintptr {
+	if __ccgo_strace {
+		trc("t=%v errnum=%v, (%v:)", t, errnum, origin(2))
+	}
+	s, _ := strerrorText(errnum)
+	n := copy(strerrorBuf[:len(strerrorBuf)-1], s)
+	strerrorBuf[n] = 0
+	return uintptr(unsafe.Pointer(&strerrorBuf[0]))
+}
+
+// int strerror_r(int errnum, char *buf, size_t buflen);
+//
+// strerror_r is the XSI one of the BSDs, macOS and illumos. It writes what
+// strerror returns to buf and returns 0. If buf is too small, it writes as
+// much as fits and returns ERANGE. For an unknown errnum it returns EINVAL.
+func Xstrerror_r(t *TLS, errnum int32, buf uintptr, buflen types.Size_t) (r int32) {
+	if __ccgo_strace {
+		trc("t=%v errnum=%v buf=%v buflen=%v, (%v:)", t, errnum, buf, buflen, origin(2))
+		defer func() { trc("-> %v", r) }()
+	}
+	s, known := strerrorText(errnum)
+	if uint64(len(s)) >= uint64(buflen) {
+		r = errno.ERANGE
+		if buflen == 0 {
+			return r
+		}
+
+		s = s[:buflen-1]
+	}
+	if !known {
+		r = errno.EINVAL
+	}
+	b := unsafe.Slice((*byte)(unsafe.Pointer(buf)), len(s)+1)
+	copy(b, s)
+	b[len(s)] = 0
+	return r
+}
+
+// strerrorText returns strerror(errnum) as the system's libc writes it, see
+// strerrorTexts, and reports whether errnum is a known error number.
+func strerrorText(errnum int32) (s string, known bool) {
+	if errnum >= 0 && int(errnum) < len(strerrorTexts) {
+		return strerrorTexts[errnum], true
+	}
+
+	if strerrorUnknownNumber {
+		return strerrorUnknown + strconv.Itoa(int(errnum)), false
+	}
+
+	return strerrorUnknown, false
 }

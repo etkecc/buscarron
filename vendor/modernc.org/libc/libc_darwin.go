@@ -90,28 +90,36 @@ type file uintptr
 func (f file) fd() int32      { return int32((*stdio.FILE)(unsafe.Pointer(f)).F_file) }
 func (f file) setFd(fd int32) { (*stdio.FILE)(unsafe.Pointer(f)).F_file = int16(fd) }
 
+// fileEOF and fileErr are the FILE _flags bits of the system stdio.h, __SEOF
+// and __SERR. Its feof, ferror and clearerr macros, and their _unlocked forms,
+// read and clear these bits in transpiled code, so the functions must use them too.
+const (
+	fileEOF = 0x20 // __SEOF
+	fileErr = 0x40 // __SERR
+)
+
 func (f file) err() bool {
-	return (*stdio.FILE)(unsafe.Pointer(f)).F_flags&1 != 0
+	return (*stdio.FILE)(unsafe.Pointer(f)).F_flags&fileErr != 0
 }
 
 func (f file) setErr() {
-	(*stdio.FILE)(unsafe.Pointer(f)).F_flags |= 1
+	(*stdio.FILE)(unsafe.Pointer(f)).F_flags |= fileErr
 }
 
 func (f file) clearErr() {
-	(*stdio.FILE)(unsafe.Pointer(f)).F_flags &^= 3
+	(*stdio.FILE)(unsafe.Pointer(f)).F_flags &^= fileErr | fileEOF
 }
 
 func (f file) eof() bool {
-	return (*stdio.FILE)(unsafe.Pointer(f)).F_flags&2 != 0
+	return (*stdio.FILE)(unsafe.Pointer(f)).F_flags&fileEOF != 0
 }
 
 func (f file) setEOF() {
-	(*stdio.FILE)(unsafe.Pointer(f)).F_flags |= 2
+	(*stdio.FILE)(unsafe.Pointer(f)).F_flags |= fileEOF
 }
 
 func (f file) clearEOF() {
-	(*stdio.FILE)(unsafe.Pointer(f)).F_flags &^= 2
+	(*stdio.FILE)(unsafe.Pointer(f)).F_flags &^= fileEOF
 }
 
 func (f file) close(t *TLS) int32 {
@@ -567,42 +575,20 @@ func Xchdir(t *TLS, path uintptr) int32 {
 var localtime time.Tm
 
 // struct tm *localtime(const time_t *timep);
-func Xlocaltime(_ *TLS, timep uintptr) uintptr {
-	loc := getLocalLocation()
-	ut := *(*time.Time_t)(unsafe.Pointer(timep))
-	t := gotime.Unix(int64(ut), 0).In(loc)
-	localtime.Ftm_sec = int32(t.Second())
-	localtime.Ftm_min = int32(t.Minute())
-	localtime.Ftm_hour = int32(t.Hour())
-	localtime.Ftm_mday = int32(t.Day())
-	localtime.Ftm_mon = int32(t.Month() - 1)
-	localtime.Ftm_year = int32(t.Year() - 1900)
-	localtime.Ftm_wday = int32(t.Weekday())
-	localtime.Ftm_yday = int32(t.YearDay() - 1)
-	localtime.Ftm_isdst = Bool32(isTimeDST(t))
-	_, off := t.Zone()
-	localtime.Ftm_gmtoff = int64(off)
-	localtime.Ftm_zone = 0
+func Xlocaltime(t *TLS, timep uintptr) uintptr {
+	if !localtimeTm(t, int64(*(*time.Time_t)(unsafe.Pointer(timep))), &localtime) {
+		return 0
+	}
+
 	return uintptr(unsafe.Pointer(&localtime))
 }
 
 // struct tm *localtime_r(const time_t *timep, struct tm *result);
-func Xlocaltime_r(_ *TLS, timep, result uintptr) uintptr {
-	loc := getLocalLocation()
-	ut := *(*time_t)(unsafe.Pointer(timep))
-	t := gotime.Unix(int64(ut), 0).In(loc)
-	(*time.Tm)(unsafe.Pointer(result)).Ftm_sec = int32(t.Second())
-	(*time.Tm)(unsafe.Pointer(result)).Ftm_min = int32(t.Minute())
-	(*time.Tm)(unsafe.Pointer(result)).Ftm_hour = int32(t.Hour())
-	(*time.Tm)(unsafe.Pointer(result)).Ftm_mday = int32(t.Day())
-	(*time.Tm)(unsafe.Pointer(result)).Ftm_mon = int32(t.Month() - 1)
-	(*time.Tm)(unsafe.Pointer(result)).Ftm_year = int32(t.Year() - 1900)
-	(*time.Tm)(unsafe.Pointer(result)).Ftm_wday = int32(t.Weekday())
-	(*time.Tm)(unsafe.Pointer(result)).Ftm_yday = int32(t.YearDay() - 1)
-	(*time.Tm)(unsafe.Pointer(result)).Ftm_isdst = Bool32(isTimeDST(t))
-	_, off := t.Zone()
-	(*time.Tm)(unsafe.Pointer(result)).Ftm_gmtoff = int64(off)
-	(*time.Tm)(unsafe.Pointer(result)).Ftm_zone = 0
+func Xlocaltime_r(t *TLS, timep, result uintptr) uintptr {
+	if !localtimeTm(t, int64(*(*time_t)(unsafe.Pointer(timep))), (*time.Tm)(unsafe.Pointer(result))) {
+		return 0
+	}
+
 	return result
 }
 
@@ -1572,20 +1558,6 @@ func Xtzset(t *TLS) {
 	//TODO
 }
 
-var strerrorBuf [100]byte
-
-// char *strerror(int errnum);
-func Xstrerror(t *TLS, errnum int32) uintptr {
-	if __ccgo_strace {
-		trc("t=%v errnum=%v, (%v:)", t, errnum, origin(2))
-	}
-	// 	if dmesgs {
-	// 		dmesg("%v: %v\n%s", origin(1), errnum, debug.Stack())
-	// 	}
-	copy(strerrorBuf[:], fmt.Sprintf("strerror(%d)\x00", errnum))
-	return uintptr(unsafe.Pointer(&strerrorBuf[0]))
-}
-
 // void *dlopen(const char *filename, int flags);
 func Xdlopen(t *TLS, filename uintptr, flags int32) uintptr {
 	if __ccgo_strace {
@@ -1824,29 +1796,18 @@ func Xfwrite(t *TLS, ptr uintptr, size, nmemb types.Size_t, stream uintptr) type
 	defer file(stream).mu().Unlock()
 
 	file(stream).unread()
-	fd := uintptr(file(stream).fd())
-	count := size * nmemb
-	var n int
-	var err error
-	switch {
-	case count == 0:
-		n, err = unix.Write(int(fd), nil)
-	default:
-		n, err = unix.Write(int(fd), (*RawMem)(unsafe.Pointer(ptr))[:count:count])
-		if dmesgs {
-			dmesg("%v: fd %v, count %#x\n%s", origin(1), fd, count, hex.Dump((*RawMem)(unsafe.Pointer(ptr))[:count:count]))
-		}
+	fd := file(stream).fd()
+	b := unsafe.Slice((*byte)(unsafe.Pointer(ptr)), size*nmemb)
+	if dmesgs {
+		dmesg("%v: fd %v, count %#x\n%s", origin(1), fd, len(b), hex.Dump(b))
 	}
+	n, err := writeAll(int(fd), b)
 	if err != nil {
 		if dmesgs {
 			dmesg("%v: %v FAIL", origin(1), err)
 		}
+		t.setErrno(err)
 		file(stream).setErr()
-		return types.Size_t(n) / size
-	}
-
-	if dmesgs {
-		dmesg("%v: ok", origin(1))
 	}
 	return types.Size_t(n) / size
 }
@@ -3541,4 +3502,11 @@ func Xopenpty(t *TLS, amaster, aslave, name, termp, winp uintptr) int32 {
 		copy(unsafe.Slice((*byte)(unsafe.Pointer(name)), len(s)+1), s+"\x00")
 	}
 	return 0
+}
+
+// tmSetZone sets the zone fields of tm for a time in the zone abbreviated name,
+// off seconds east of UTC.
+func tmSetZone(tm *time.Tm, name string, off int) {
+	tm.Ftm_gmtoff = int64(off)
+	tm.Ftm_zone = tzAbbrev(name)
 }

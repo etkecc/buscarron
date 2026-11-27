@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
 	"strings"
 	gotime "time"
 	"unsafe"
@@ -135,28 +134,36 @@ func (f file) setFd(fd int32) { (*stdio.FILE)(unsafe.Pointer(f.sF())).F_file = i
 // id returns the address that identifies f, see stdio_unbuffered.go.
 func (f file) id() uintptr { return uintptr(f.sF()) }
 
+// fileEOF and fileErr are the FILE _flags bits of the system stdio.h, __SEOF
+// and __SERR. Its feof, ferror and clearerr macros, and their _unlocked forms,
+// read and clear these bits in transpiled code, so the functions must use them too.
+const (
+	fileEOF = 0x20 // __SEOF
+	fileErr = 0x40 // __SERR
+)
+
 func (f file) err() bool {
-	return (*stdio.FILE)(unsafe.Pointer(f.sF())).F_flags&1 != 0
+	return (*stdio.FILE)(unsafe.Pointer(f.sF())).F_flags&fileErr != 0
 }
 
 func (f file) setErr() {
-	(*stdio.FILE)(unsafe.Pointer(f.sF())).F_flags |= 1
+	(*stdio.FILE)(unsafe.Pointer(f.sF())).F_flags |= fileErr
 }
 
 func (f file) eof() bool {
-	return (*stdio.FILE)(unsafe.Pointer(f.sF())).F_flags&2 != 0
+	return (*stdio.FILE)(unsafe.Pointer(f.sF())).F_flags&fileEOF != 0
 }
 
 func (f file) setEOF() {
-	(*stdio.FILE)(unsafe.Pointer(f.sF())).F_flags |= 2
+	(*stdio.FILE)(unsafe.Pointer(f.sF())).F_flags |= fileEOF
 }
 
 func (f file) clearErr() {
-	(*stdio.FILE)(unsafe.Pointer(f.sF())).F_flags &^= 3
+	(*stdio.FILE)(unsafe.Pointer(f.sF())).F_flags &^= fileErr | fileEOF
 }
 
 func (f file) clearEOF() {
-	(*stdio.FILE)(unsafe.Pointer(f.sF())).F_flags &^= 2
+	(*stdio.FILE)(unsafe.Pointer(f.sF())).F_flags &^= fileEOF
 }
 
 // sysRead reads up to n bytes into the C memory at p from the descriptor of f.
@@ -291,22 +298,11 @@ func Xchdir(t *TLS, path uintptr) int32 {
 var localtime time.Tm
 
 // struct tm *localtime(const time_t *timep);
-func Xlocaltime(_ *TLS, timep uintptr) uintptr {
-	loc := getLocalLocation()
-	ut := *(*time.Time_t)(unsafe.Pointer(timep))
-	t := gotime.Unix(int64(ut), 0).In(loc)
-	localtime.Ftm_sec = int32(t.Second())
-	localtime.Ftm_min = int32(t.Minute())
-	localtime.Ftm_hour = int32(t.Hour())
-	localtime.Ftm_mday = int32(t.Day())
-	localtime.Ftm_mon = int32(t.Month() - 1)
-	localtime.Ftm_year = int32(t.Year() - 1900)
-	localtime.Ftm_wday = int32(t.Weekday())
-	localtime.Ftm_yday = int32(t.YearDay() - 1)
-	localtime.Ftm_isdst = Bool32(isTimeDST(t))
-	_, off := t.Zone()
-	setGmtoff(&localtime.Ftm_gmtoff, off)
-	localtime.Ftm_zone = 0
+func Xlocaltime(t *TLS, timep uintptr) uintptr {
+	if !localtimeTm(t, int64(*(*time.Time_t)(unsafe.Pointer(timep))), &localtime) {
+		return 0
+	}
+
 	return uintptr(unsafe.Pointer(&localtime))
 }
 
@@ -314,22 +310,11 @@ func Xlocaltime(_ *TLS, timep uintptr) uintptr {
 func setGmtoff[T ~int32 | ~int64](p *T, off int) { *p = T(off) }
 
 // struct tm *localtime_r(const time_t *timep, struct tm *result);
-func Xlocaltime_r(_ *TLS, timep, result uintptr) uintptr {
-	loc := getLocalLocation()
-	ut := *(*time.Time_t)(unsafe.Pointer(timep))
-	t := gotime.Unix(int64(ut), 0).In(loc)
-	(*time.Tm)(unsafe.Pointer(result)).Ftm_sec = int32(t.Second())
-	(*time.Tm)(unsafe.Pointer(result)).Ftm_min = int32(t.Minute())
-	(*time.Tm)(unsafe.Pointer(result)).Ftm_hour = int32(t.Hour())
-	(*time.Tm)(unsafe.Pointer(result)).Ftm_mday = int32(t.Day())
-	(*time.Tm)(unsafe.Pointer(result)).Ftm_mon = int32(t.Month() - 1)
-	(*time.Tm)(unsafe.Pointer(result)).Ftm_year = int32(t.Year() - 1900)
-	(*time.Tm)(unsafe.Pointer(result)).Ftm_wday = int32(t.Weekday())
-	(*time.Tm)(unsafe.Pointer(result)).Ftm_yday = int32(t.YearDay() - 1)
-	(*time.Tm)(unsafe.Pointer(result)).Ftm_isdst = Bool32(isTimeDST(t))
-	_, off := t.Zone()
-	setGmtoff(&(*time.Tm)(unsafe.Pointer(result)).Ftm_gmtoff, off)
-	(*time.Tm)(unsafe.Pointer(result)).Ftm_zone = 0
+func Xlocaltime_r(t *TLS, timep, result uintptr) uintptr {
+	if !localtimeTm(t, int64(*(*time.Time_t)(unsafe.Pointer(timep))), (*time.Tm)(unsafe.Pointer(result))) {
+		return 0
+	}
+
 	return result
 }
 
@@ -1236,20 +1221,6 @@ func Xtzset(t *TLS) {
 	//TODO
 }
 
-var strerrorBuf [100]byte
-
-// char *strerror(int errnum);
-func Xstrerror(t *TLS, errnum int32) uintptr {
-	if __ccgo_strace {
-		trc("t=%v errnum=%v, (%v:)", t, errnum, origin(2))
-	}
-	if dmesgs {
-		dmesg("%v: %v\n%s", origin(1), errnum, debug.Stack())
-	}
-	copy(strerrorBuf[:], fmt.Sprintf("strerror(%d)\x00", errnum))
-	return uintptr(unsafe.Pointer(&strerrorBuf[0]))
-}
-
 // void *dlopen(const char *filename, int flags);
 func Xdlopen(t *TLS, filename uintptr, flags int32) uintptr {
 	if __ccgo_strace {
@@ -1456,11 +1427,10 @@ func Xfwrite(t *TLS, ptr uintptr, size, nmemb types.Size_t, stream uintptr) type
 	if size == 0 || nmemb == 0 {
 		return 0
 	}
-	buf := unsafe.Slice((*byte)(unsafe.Pointer(ptr)), nmemb*size)
-	m, err := unix.Write(int(file(stream).fd()), buf)
+	m, err := writeAll(int(file(stream).fd()), unsafe.Slice((*byte)(unsafe.Pointer(ptr)), size*nmemb))
 	if err != nil {
+		t.setErrno(err)
 		file(stream).setErr()
-		return 0
 	}
 
 	// if dmesgs {
@@ -1488,14 +1458,6 @@ func Xferror(t *TLS, stream uintptr) int32 {
 		trc("t=%v stream=%v, (%v:)", t, stream, origin(2))
 	}
 	return Bool32(file(stream).err())
-}
-
-// int fscanf(FILE *stream, const char *format, ...);
-func Xfscanf(t *TLS, stream, format, va uintptr) int32 {
-	if __ccgo_strace {
-		trc("t=%v va=%v, (%v:)", t, va, origin(2))
-	}
-	panic(todo(""))
 }
 
 // int fputs(const char *s, FILE *stream);
@@ -1676,6 +1638,9 @@ func X__swbuf(t *TLS, n int32, file uintptr) int32 {
 	if __ccgo_strace {
 		trc("t=%v n=%v file=%v, (%v:)", t, n, file, origin(2))
 	}
+	// The putc_unlocked macro calls __swbuf once --_w went negative. As in
+	// __srget, put _w back to 0 so it cannot wrap.
+	(*stdio.FILE)(unsafe.Pointer(file)).F_w = 0
 	return Xfputc(t, n, file) //TODO improve performance, use a real buffer.
 }
 
@@ -1944,6 +1909,10 @@ func X__srget(t *TLS, stream uintptr) int32 {
 	if __ccgo_strace {
 		trc("t=%v stream=%v, (%v:)", t, stream, origin(2))
 	}
+	// The getc_unlocked macro calls __srget once --_r went negative. Input is not
+	// buffered here, so put _r back to 0: else it counts down on every call and
+	// after 2^31 of them wraps, and the macro reads through the NULL _p.
+	(*stdio.FILE)(unsafe.Pointer(stream)).F_r = 0
 	return Xgetc(t, stream)
 }
 
@@ -2789,3 +2758,10 @@ const (
 	ftwMaxFDs      = 64   // OPEN_MAX of <sys/syslimits.h>, the largest nfds ftw accepts
 	ftwFollowLinks = true // ftw follows symbolic links below the root
 )
+
+// tmSetZone sets the zone fields of tm for a time in the zone abbreviated name,
+// off seconds east of UTC.
+func tmSetZone(tm *time.Tm, name string, off int) {
+	setGmtoff(&tm.Ftm_gmtoff, off)
+	tm.Ftm_zone = tzAbbrev(name)
+}
