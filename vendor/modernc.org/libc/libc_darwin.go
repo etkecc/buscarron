@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	mbits "math/bits"
 	"os"
 	gosignal "os/signal"
@@ -123,7 +124,15 @@ func (f file) clearEOF() {
 }
 
 func (f file) close(t *TLS) int32 {
-	r := Xclose(t, f.fd())
+	var r int32
+	switch s := f.s(); {
+	case f.cookie():
+		if s.F_close != 0 {
+			r = (*(*func(*TLS, uintptr) int32)(unsafe.Pointer(&struct{ uintptr }{s.F_close})))(t, s.F_cookie)
+		}
+	default:
+		r = Xclose(t, f.fd())
+	}
 	Xfree(t, f.s().F_bf.F_base)
 	Xfree(t, uintptr(f))
 	if r < 0 {
@@ -155,11 +164,18 @@ func (f file) sysread(t *TLS, b []byte) int {
 		return 0
 	}
 
-	n, err := unix.Read(int(f.fd()), b)
+	var n int
+	var err error
+	switch {
+	case f.cookie():
+		n, err = f.cookieIO(t, f.s().F_read, b)
+	default:
+		n, err = unix.Read(int(f.fd()), b)
+	}
 	switch {
 	case err != nil:
 		f.setErr()
-		t.setErrno(err)
+		setErrno(t, err)
 		return 0
 	case n == 0:
 		f.setEOF()
@@ -241,18 +257,99 @@ func (f file) read(t *TLS, b []byte) int {
 	return n
 }
 
-// unread drops buffered input and moves the descriptor back to the stream position.
-// It fails, keeping the buffer, if the descriptor is not seekable.
-func (f file) unread() bool {
+// unread drops buffered input and moves the descriptor, or the funopen stream,
+// back to the stream position. It fails, keeping the buffer, if they cannot
+// seek.
+func (f file) unread(t *TLS) bool {
 	s := f.s()
 	if s.F_r > 0 {
-		if _, err := unix.Seek(int(f.fd()), -int64(s.F_r), io.SeekCurrent); err != nil {
+		var err error
+		switch {
+		case f.cookie():
+			_, err = f.cookieSeek(t, -types.Off_t(s.F_r), stdio.SEEK_CUR)
+		default:
+			_, err = unix.Seek(int(f.fd()), -int64(s.F_r), io.SeekCurrent)
+		}
+		if err != nil {
 			return false
 		}
 	}
 
 	s.F_r = 0
 	return true
+}
+
+// errCookie is the error of a read, write or seek function of a funopen
+// stream that failed. The function sets errno itself.
+var errCookie = errors.New("funopen stream function failed")
+
+// setErrno sets errno to err, unless a funopen stream function set it.
+func setErrno(t *TLS, err error) {
+	if err != errCookie {
+		t.setErrno(err)
+	}
+}
+
+// cookie reports whether funopen made f. As in Apple's libc, its reads,
+// writes, seeks and closing go to the C functions in _read, _write, _seek and
+// _close, called with _cookie, instead of to a descriptor, which is -1.
+func (f file) cookie() bool {
+	s := f.s()
+	return s.F_read != 0 || s.F_write != 0
+}
+
+// cookieIO calls fn, the read or write function of a funopen stream, for b, at
+// most math.MaxInt32 bytes at a time. A result below zero is an error, so is a
+// stream opened without fn.
+func (f file) cookieIO(t *TLS, fn uintptr, b []byte) (int, error) {
+	if fn == 0 {
+		return 0, unix.EBADF
+	}
+
+	if len(b) == 0 {
+		return 0, nil
+	}
+
+	r := (*(*func(*TLS, uintptr, uintptr, int32) int32)(unsafe.Pointer(&struct{ uintptr }{fn})))(t, f.s().F_cookie, uintptr(unsafe.Pointer(&b[0])), int32(min(len(b), math.MaxInt32)))
+	if r < 0 {
+		return 0, errCookie
+	}
+
+	return int(r), nil
+}
+
+// cookieWrite writes all of b to the funopen stream f. A write function that
+// writes nothing fails, as in Apple's libc.
+func (f file) cookieWrite(t *TLS, b []byte) (n int, err error) {
+	for n < len(b) {
+		m, err := f.cookieIO(t, f.s().F_write, b[n:])
+		if err != nil {
+			return n, err
+		}
+
+		if m == 0 {
+			return n, errCookie
+		}
+
+		n += m
+	}
+	return n, nil
+}
+
+// cookieSeek calls the seek function of the funopen stream f. A stream opened
+// without one cannot seek.
+func (f file) cookieSeek(t *TLS, offset types.Off_t, whence int32) (types.Off_t, error) {
+	fn := f.s().F_seek
+	if fn == 0 {
+		return -1, unix.ESPIPE
+	}
+
+	r := (*(*func(*TLS, uintptr, int64, int32) int64)(unsafe.Pointer(&struct{ uintptr }{fn})))(t, f.s().F_cookie, offset, whence)
+	if r < 0 {
+		return -1, errCookie
+	}
+
+	return types.Off_t(r), nil
 }
 
 func newFile(t *TLS, fd int32) uintptr {
@@ -319,15 +416,9 @@ func X__inline_isnanl(t *TLS, x float64) int32 {
 // int fprintf(FILE *stream, const char *format, ...);
 func Xfprintf(t *TLS, stream, format, args uintptr) int32 {
 	if __ccgo_strace {
-		trc("t=%v args=%v, (%v:)", t, args, origin(2))
+		trc("t=%v stream=%v args=%v, (%v:)", t, stream, args, origin(2))
 	}
-	b := printf(format, args)
-	file(stream).mu().Lock()
-	defer file(stream).mu().Unlock()
-
-	file(stream).unread()
-	n, _ := fwrite(file(stream).fd(), b)
-	return int32(n)
+	return fprintf(t, stream, printf(format, args))
 }
 
 // int usleep(useconds_t usec);
@@ -440,6 +531,21 @@ func X__error(t *TLS) uintptr {
 	return t.errnop
 }
 
+// int __signbit(double x);
+func X__signbit(t *TLS, x float64) int32 {
+	return int32(math.Float64bits(x) >> 63)
+}
+
+// int __signbitf(float x);
+func X__signbitf(t *TLS, x float32) int32 {
+	return int32(math.Float32bits(x) >> 31)
+}
+
+// int __signbitl(long double x);
+func X__signbitl(t *TLS, x float64) int32 {
+	return int32(math.Float64bits(x) >> 63)
+}
+
 // int isspace(int c);
 func Xisspace(t *TLS, c int32) int32 {
 	if __ccgo_strace {
@@ -448,15 +554,28 @@ func Xisspace(t *TLS, c int32) int32 {
 	return __isspace(t, c)
 }
 
-// void __assert_rtn(const char *, const char *, int, const char *)
+// void __assert_rtn(const char *func, const char *file, int line, const char *failedexpr);
+//
+// Apple's assert.h makes a failed assert as __assert_rtn(__func__, __FILE__,
+// __LINE__, #e). Like Apple's, it writes the message straight to file
+// descriptor 2, without stdio, and aborts. A func of NULL leaves the function
+// out, and a func of (const char *)-1 selects the format of the old
+// __eprintf.
 func X__assert_rtn(t *TLS, function, file uintptr, line int32, assertion uintptr) {
 	if __ccgo_strace {
-		trc("t=%v file=%v line=%v assertion=%v, (%v:)", t, file, line, assertion, origin(2))
+		trc("t=%v function=%v file=%v line=%v assertion=%v, (%v:)", t, function, file, line, assertion, origin(2))
 	}
-	panic(todo(""))
-	// fmt.Fprintf(os.Stderr, "assertion failure: %s:%d.%s: %s\n", GoString(file), line, GoString(function), GoString(assertion))
-	// os.Stderr.Sync()
-	// Xexit(t, 1)
+	var msg string
+	switch function {
+	case ^uintptr(0):
+		msg = fmt.Sprintf("%s:%d: failed assertion `%s'\n", GoString(file), line, GoString(assertion))
+	case 0:
+		msg = fmt.Sprintf("Assertion failed: (%s), file %s, line %d.\n", GoString(assertion), GoString(file), line)
+	default:
+		msg = fmt.Sprintf("Assertion failed: (%s), function %s, file %s, line %d.\n", GoString(assertion), GoString(function), GoString(file), line)
+	}
+	os.Stderr.WriteString(msg)
+	Xabort(t)
 }
 
 // int getrusage(int who, struct rusage *usage);
@@ -479,17 +598,19 @@ func Xfgetc(t *TLS, stream uintptr) int32 {
 	}
 	f := file(stream)
 	s := f.s()
-	mu := f.mu()
-	mu.Lock()
+	// Deferred, so that a panic unwinding fgetc, such as a fault recovered
+	// under debug.SetPanicOnFault, does not leave the FILE locked.
+	f.mu().Lock()
+
+	defer f.mu().Unlock()
+
 	if s.F_r <= 0 && !f.fill(t) {
-		mu.Unlock()
 		return stdio.EOF
 	}
 
 	s.F_r--
 	c := *(*byte)(unsafe.Pointer(s.F_p))
 	s.F_p++
-	mu.Unlock()
 	return int32(c)
 }
 
@@ -1314,12 +1435,7 @@ func Xraise(t *TLS, sig int32) int32 {
 	if __ccgo_strace {
 		trc("t=%v sig=%v, (%v:)", t, sig, origin(2))
 	}
-	if err := unix.Kill(unix.Getpid(), unix.Signal(sig)); err != nil {
-		t.setErrno(err)
-		return -1
-	}
-
-	return 0
+	return raiseSignal(t, sig)
 }
 
 // // int backtrace(void **buffer, int size);
@@ -1614,22 +1730,6 @@ func Xgai_strerror(t *TLS, errcode int32) uintptr {
 	// return uintptr(unsafe.Pointer(&gai_strerrorBuf))
 }
 
-// int tcgetattr(int fd, struct termios *termios_p);
-func Xtcgetattr(t *TLS, fd int32, termios_p uintptr) int32 {
-	if __ccgo_strace {
-		trc("t=%v fd=%v termios_p=%v, (%v:)", t, fd, termios_p, origin(2))
-	}
-	panic(todo(""))
-}
-
-// int tcsetattr(int fd, int optional_actions, const struct termios *termios_p);
-func Xtcsetattr(t *TLS, fd, optional_actions int32, termios_p uintptr) int32 {
-	if __ccgo_strace {
-		trc("t=%v optional_actions=%v termios_p=%v, (%v:)", t, optional_actions, termios_p, origin(2))
-	}
-	panic(todo(""))
-}
-
 // speed_t cfgetospeed(const struct termios *termios_p);
 func Xcfgetospeed(t *TLS, termios_p uintptr) termios.Speed_t {
 	if __ccgo_strace {
@@ -1736,6 +1836,7 @@ func Xabort(t *TLS) {
 	if __ccgo_strace {
 		trc("t=%v, (%v:)", t, origin(2))
 	}
+	t.abortUnwound(signal.SIGABRT)
 	if dmesgs {
 		dmesg("%v:", origin(1))
 	}
@@ -1747,8 +1848,22 @@ func Xabort(t *TLS) {
 	(*signal.Sigaction)(unsafe.Pointer(p)).F__sigaction_u.F__sa_handler = signal.SIG_DFL
 	Xsigaction(t, signal.SIGABRT, p, 0)
 	Xfree(t, p)
+	// The process must die by SIGABRT with nothing on stderr: SQLite's
+	// writecrash.test wants Tcl's exec to report "child killed: ...".
+	// Xsigaction records SIG_DFL for os/signal only, the Go runtime's handler
+	// stays installed in the kernel, catches the signal, prints a goroutine
+	// dump and only then dies. So reset SIGABRT in the kernel, unblock it in
+	// this thread and send it. kill(2) is process-directed: should the kernel
+	// deliver it to another thread, the process dies a moment later, and the
+	// sleep keeps this thread from running into the panic before that.
+	runtime.LockOSThread()
+	var sa signal.X__sigaction // SIG_DFL
+	unix.Syscall(unix.SYS_SIGACTION, signal.SIGABRT, uintptr(unsafe.Pointer(&sa)), 0)
+	set := signal.Sigset_t(1 << (signal.SIGABRT - 1))
+	unix.Syscall(unix.SYS_SIGPROCMASK, signal.SIG_UNBLOCK, uintptr(unsafe.Pointer(&set)), 0)
 	unix.Kill(unix.Getpid(), unix.Signal(signal.SIGABRT))
-	panic(todo("unrechable"))
+	gotime.Sleep(gotime.Second)
+	panic(todo("unreachable"))
 }
 
 // int fflush(FILE *stream);
@@ -1760,9 +1875,57 @@ func Xfflush(t *TLS, stream uintptr) int32 {
 	// unseekable descriptors.
 	if stream != 0 {
 		file(stream).mu().Lock()
-		file(stream).unread()
-		file(stream).mu().Unlock()
+
+		defer file(stream).mu().Unlock()
+
+		file(stream).unread(t)
 	}
+	return 0
+}
+
+// FILE *funopen(const void *cookie, int (*readfn)(void *, char *, int), int (*writefn)(void *, const char *, int), fpos_t (*seekfn)(void *, fpos_t, int), int (*closefn)(void *));
+//
+// funopen returns a stream whose reads, writes, seeks and closing call
+// readfn, writefn, seekfn and closefn with cookie, as in Apple's libc. Any of
+// them may be NULL, but not both readfn and writefn. A stream without seekfn
+// cannot seek, and one without closefn just goes away at fclose. Its fileno is
+// -1. Output is not buffered: each write of a stdio function is one call of
+// writefn, repeated while it writes less. Input is buffered, so readfn may be
+// asked for more bytes than the reader wants.
+func Xfunopen(t *TLS, cookie, readfn, writefn, seekfn, closefn uintptr) uintptr {
+	if __ccgo_strace {
+		trc("t=%v cookie=%v readfn=%v writefn=%v seekfn=%v closefn=%v, (%v:)", t, cookie, readfn, writefn, seekfn, closefn, origin(2))
+	}
+	if readfn == 0 && writefn == 0 {
+		t.setErrno(errno.EINVAL)
+		return 0
+	}
+
+	p := newFile(t, -1)
+	if p == 0 {
+		t.setErrno(errno.ENOMEM)
+		return 0
+	}
+
+	s := file(p).s()
+	s.F_cookie, s.F_read, s.F_write, s.F_seek, s.F_close = cookie, readfn, writefn, seekfn, closefn
+	return p
+}
+
+// int fpurge(FILE *stream);
+//
+// fpurge drops the buffered input of stream and the bytes ungetc pushed back.
+// Output is not buffered, so there is nothing else to drop.
+func Xfpurge(t *TLS, stream uintptr) int32 {
+	if __ccgo_strace {
+		trc("t=%v stream=%v, (%v:)", t, stream, origin(2))
+	}
+	f := file(stream)
+	f.mu().Lock()
+
+	defer f.mu().Unlock()
+
+	f.s().F_r = 0
 	return 0
 }
 
@@ -1795,18 +1958,25 @@ func Xfwrite(t *TLS, ptr uintptr, size, nmemb types.Size_t, stream uintptr) type
 	file(stream).mu().Lock()
 	defer file(stream).mu().Unlock()
 
-	file(stream).unread()
+	file(stream).unread(t)
 	fd := file(stream).fd()
 	b := unsafe.Slice((*byte)(unsafe.Pointer(ptr)), size*nmemb)
 	if dmesgs {
 		dmesg("%v: fd %v, count %#x\n%s", origin(1), fd, len(b), hex.Dump(b))
 	}
-	n, err := writeAll(int(fd), b)
+	var n int
+	var err error
+	switch {
+	case file(stream).cookie():
+		n, err = file(stream).cookieWrite(t, b)
+	default:
+		n, err = writeAll(int(fd), b)
+	}
 	if err != nil {
 		if dmesgs {
 			dmesg("%v: %v FAIL", origin(1), err)
 		}
-		t.setErrno(err)
+		setErrno(t, err)
 		file(stream).setErr()
 	}
 	return types.Size_t(n) / size
@@ -1818,11 +1988,10 @@ func Xfclose(t *TLS, stream uintptr) int32 {
 		trc("t=%v stream=%v, (%v:)", t, stream, origin(2))
 	}
 	r := file(stream).close(t)
-	if r != 0 {
+	if r != 0 { // close(2) or the close function of a funopen stream set errno.
 		if dmesgs {
 			dmesg("%v: %v FAIL", origin(1), r)
 		}
-		t.setErrno(r)
 		return stdio.EOF
 	}
 
@@ -1840,7 +2009,17 @@ func Xfputc(t *TLS, c int32, stream uintptr) int32 {
 	file(stream).mu().Lock()
 	defer file(stream).mu().Unlock()
 
-	file(stream).unread()
+	file(stream).unread(t)
+	if file(stream).cookie() {
+		if _, err := file(stream).cookieWrite(t, []byte{byte(c)}); err != nil {
+			setErrno(t, err)
+			file(stream).setErr()
+			return stdio.EOF
+		}
+
+		return int32(byte(c))
+	}
+
 	if _, err := fwrite(file(stream).fd(), []byte{byte(c)}); err != nil {
 		return stdio.EOF
 	}
@@ -1857,11 +2036,24 @@ func fseeko(t *TLS, stream uintptr, offset types.Off_t, whence int32) int32 {
 	if r := f.s().F_r; whence == stdio.SEEK_CUR && r > 0 {
 		offset -= types.Off_t(r)
 	}
+	// A failed seek, such as ESPIPE on a pipe, sets errno and leaves the error
+	// indicator alone, as in macOS's libc and musl. SQLite's readfile seeks a
+	// FIFO to its end, rewinds it, reads it and then checks ferror.
+	if f.cookie() {
+		if _, err := f.cookieSeek(t, offset, whence); err != nil {
+			setErrno(t, err)
+			return -1
+		}
+
+		f.s().F_r = 0
+		f.clearEOF()
+		return 0
+	}
+
 	if n := Xlseek(t, int32(file(stream).fd()), offset, whence); n < 0 {
 		if dmesgs {
 			dmesg("%v: fd %v, off %#x, whence %v: %v", origin(1), file(stream).fd(), offset, whenceStr(whence), n)
 		}
-		file(stream).setErr()
 		return -1
 	}
 
@@ -1878,10 +2070,18 @@ func ftello(t *TLS, stream uintptr) types.Off_t {
 	file(stream).mu().Lock()
 	defer file(stream).mu().Unlock()
 
-	n := Xlseek(t, file(stream).fd(), 0, stdio.SEEK_CUR)
-	if n < 0 {
-		file(stream).setErr()
-		return -1
+	var n types.Off_t
+	switch f := file(stream); {
+	case f.cookie():
+		var err error
+		if n, err = f.cookieSeek(t, 0, stdio.SEEK_CUR); err != nil {
+			setErrno(t, err)
+			return -1
+		}
+	default:
+		if n = Xlseek(t, f.fd(), 0, stdio.SEEK_CUR); n < 0 { // Like fseeko, without setting the error indicator.
+			return -1
+		}
 	}
 
 	if r := file(stream).s().F_r; r > 0 {
@@ -1922,7 +2122,17 @@ func Xfputs(t *TLS, s, stream uintptr) int32 {
 	file(stream).mu().Lock()
 	defer file(stream).mu().Unlock()
 
-	file(stream).unread()
+	file(stream).unread(t)
+	if file(stream).cookie() {
+		if _, err := file(stream).cookieWrite(t, unsafe.Slice((*byte)(unsafe.Pointer(s)), Xstrlen(t, s))); err != nil {
+			setErrno(t, err)
+			file(stream).setErr()
+			return stdio.EOF
+		}
+
+		return 0
+	}
+
 	if _, _, err := unix.Syscall(unix.SYS_WRITE, uintptr(file(stream).fd()), s, uintptr(Xstrlen(t, s))); err != 0 {
 		return -1
 	}
@@ -2192,28 +2402,6 @@ func Xcopyfile(t *TLS, _ ...interface{}) int32 {
 	panic(todo(""))
 }
 
-// int truncate(const char *path, off_t length);
-func Xtruncate(t *TLS, path uintptr, length types.Off_t) int32 {
-	if __ccgo_strace {
-		trc("t=%v path=%v length=%v, (%v:)", t, path, length, origin(2))
-	}
-	if err := unix.Truncate(GoString(path), int64(length)); err != nil {
-		t.setErrno(err)
-		return -1
-	}
-
-	return 0
-}
-
-type darwinDir struct {
-	buf [4096]byte
-	fd  int
-	h   int
-	l   int
-
-	eof bool
-}
-
 // DIR *opendir(const char *name);
 func Xopendir(t *TLS, name uintptr) uintptr {
 	if __ccgo_strace {
@@ -2241,6 +2429,7 @@ func Xopendir(t *TLS, name uintptr) uintptr {
 	(*darwinDir)(unsafe.Pointer(p)).h = 0
 	(*darwinDir)(unsafe.Pointer(p)).l = 0
 	(*darwinDir)(unsafe.Pointer(p)).eof = false
+	(*darwinDir)(unsafe.Pointer(p)).pos = 0
 	// trc("==== opendir: %#x", p)
 	return p
 }
@@ -2276,6 +2465,7 @@ func Xreaddir(t *TLS, dir uintptr) uintptr {
 	de := dir + unsafe.Offsetof(darwinDir{}.buf) + uintptr((*darwinDir)(unsafe.Pointer(dir)).l)
 	// trc("dir %#x de %#x", dir, de)
 	(*darwinDir)(unsafe.Pointer(dir)).l += int((*unix.Dirent)(unsafe.Pointer(de)).Reclen)
+	(*darwinDir)(unsafe.Pointer(dir)).pos++
 	// trc("final l %v, h %v", (*darwinDir)(unsafe.Pointer(dir)).l, (*darwinDir)(unsafe.Pointer(dir)).h)
 	return de
 }
@@ -2678,11 +2868,16 @@ func X__svfscanf(t *TLS, f uintptr, p, q uintptr) int32 {
 }
 
 // int	__swbuf(int, FILE *);
+//
+// The system stdio.h's __sputc macro, behind putc_unlocked and
+// putchar_unlocked, calls __swbuf when the write buffer of f is full. Output
+// is not buffered: _w is reset to 0, so __sputc calls it for every byte.
 func X__swbuf(t *TLS, i int32, f uintptr) int32 {
 	if __ccgo_strace {
 		trc("t=%v i=%v f=%v, (%v:)", t, i, f, origin(2))
 	}
-	panic(todo(""))
+	file(f).s().F_w = 0
+	return Xfputc(t, i, f)
 }
 
 // int nanosleep(const struct timespec *req, struct timespec *rem);
@@ -3166,18 +3361,6 @@ func Xfaccessat(t *TLS, dirfd int32, pathname uintptr, mode int32, flags int32) 
 	}
 
 	return 0
-}
-
-// timespecs converts the two struct timespec at p, a null p means now.
-func timespecs(p uintptr) []unix.Timespec {
-	if p == 0 {
-		return nil
-	}
-
-	return []unix.Timespec{
-		*(*unix.Timespec)(unsafe.Pointer(p)),
-		*(*unix.Timespec)(unsafe.Pointer(p + unsafe.Sizeof(unix.Timespec{}))),
-	}
 }
 
 // int utimensat(int dirfd, const char *pathname, const struct timespec times[2], int flags);

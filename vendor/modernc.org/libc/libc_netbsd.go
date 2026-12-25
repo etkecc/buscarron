@@ -7,6 +7,7 @@ package libc // import "modernc.org/libc"
 import (
 	"fmt"
 	"io"
+	"math"
 	mbits "math/bits"
 	"os"
 	"path/filepath"
@@ -25,6 +26,7 @@ import (
 	"modernc.org/libc/limits"
 	"modernc.org/libc/netdb"
 	"modernc.org/libc/netinet/in"
+	"modernc.org/libc/signal"
 	"modernc.org/libc/stdio"
 	"modernc.org/libc/sys/socket"
 	"modernc.org/libc/sys/stat"
@@ -193,10 +195,9 @@ func X___runetype(t *TLS, x int32) ulong {
 // int fprintf(FILE *stream, const char *format, ...);
 func Xfprintf(t *TLS, stream, format, args uintptr) int32 {
 	if __ccgo_strace {
-		trc("t=%v args=%v, (%v:)", t, args, origin(2))
+		trc("t=%v stream=%v args=%v, (%v:)", t, stream, args, origin(2))
 	}
-	n, _ := fwrite(int32((*stdio.FILE)(unsafe.Pointer(stream)).F_file), printf(format, args))
-	return int32(n)
+	return fprintf(t, stream, printf(format, args))
 }
 
 // int usleep(useconds_t usec);
@@ -897,7 +898,7 @@ func Xraise(t *TLS, sig int32) int32 {
 	if __ccgo_strace {
 		trc("t=%v sig=%v, (%v:)", t, sig, origin(2))
 	}
-	panic(todo(""))
+	return raiseSignal(t, sig)
 }
 
 // int backtrace(void **buffer, int size);
@@ -1191,22 +1192,6 @@ func Xgai_strerror(t *TLS, errcode int32) uintptr {
 	return uintptr(unsafe.Pointer(&gai_strerrorBuf))
 }
 
-// int tcgetattr(int fd, struct termios *termios_p);
-func Xtcgetattr(t *TLS, fd int32, termios_p uintptr) int32 {
-	if __ccgo_strace {
-		trc("t=%v fd=%v termios_p=%v, (%v:)", t, fd, termios_p, origin(2))
-	}
-	panic(todo(""))
-}
-
-// int tcsetattr(int fd, int optional_actions, const struct termios *termios_p);
-func Xtcsetattr(t *TLS, fd, optional_actions int32, termios_p uintptr) int32 {
-	if __ccgo_strace {
-		trc("t=%v optional_actions=%v termios_p=%v, (%v:)", t, optional_actions, termios_p, origin(2))
-	}
-	panic(todo(""))
-}
-
 // speed_t cfgetospeed(const struct termios *termios_p);
 func Xcfgetospeed(t *TLS, termios_p uintptr) termios.Speed_t {
 	if __ccgo_strace {
@@ -1300,6 +1285,7 @@ func Xabort(t *TLS) {
 	if __ccgo_strace {
 		trc("t=%v, (%v:)", t, origin(2))
 	}
+	t.abortUnwound(signal.SIGABRT)
 	if dmesgs {
 		dmesg("%v:", origin(1))
 	}
@@ -1611,16 +1597,8 @@ func Xreaddir(t *TLS, dir uintptr) uintptr {
 	}
 	de := dir + unsafe.Offsetof(darwinDir{}.buf) + uintptr((*darwinDir)(unsafe.Pointer(dir)).l)
 	(*darwinDir)(unsafe.Pointer(dir)).l += int((*unix.Dirent)(unsafe.Pointer(de)).Reclen)
+	(*darwinDir)(unsafe.Pointer(dir)).pos++
 	return de
-}
-
-type darwinDir struct {
-	buf [4096]byte
-	fd  int
-	h   int
-	l   int
-
-	eof bool
 }
 
 // int sscanf(const char *str, const char *format, ...);
@@ -1904,13 +1882,6 @@ func Xpwrite(t *TLS, fd int32, buf uintptr, count types.Size_t, offset types.Off
 	return types.Ssize_t(n)
 }
 
-func Xrewinddir(tls *TLS, f uintptr) {
-	if __ccgo_strace {
-		trc("tls=%v f=%v, (%v:)", tls, f, origin(2))
-	}
-	Xfseek(tls, f, 0, stdio.SEEK_SET)
-}
-
 func X__builtin_ctz(t *TLS, n uint32) int32 {
 	return int32(mbits.TrailingZeros32(n))
 }
@@ -1966,4 +1937,59 @@ func Xisxdigit(t *TLS, c int32) int32 {
 func tmSetZone(tm *time.Tm, name string, off int) {
 	setGmtoff(&tm.Ftm_gmtoff, off)
 	tm.Ftm_zone = tzAbbrev(name)
+}
+
+// int statvfs(const char *restrict path, struct statvfs *restrict buf);
+//
+// unix.Statvfs calls compat_90_statvfs1, which fills the struct statvfs of
+// NetBSD 9. NetBSD 10 made f_spare uint64_t[4] and appended f_mntfromlabel,
+// so the layouts differ from f_spare on. Call NetBSD 10's __statvfs190 with
+// ST_WAIT, as its libc does.
+func Xstatvfs(t *TLS, path uintptr, buf uintptr) int32 {
+	if __ccgo_strace {
+		trc("t=%v path=%v buf=%v, (%v:)", t, path, buf, origin(2))
+	}
+	const (
+		SYS___statvfs190 = 484
+		ST_WAIT          = 1
+	)
+	if _, _, err := unix.Syscall(SYS___statvfs190, path, buf, ST_WAIT); err != 0 {
+		t.setErrno(err)
+		return -1
+	}
+
+	return 0
+}
+
+// int mknod(const char *pathname, mode_t mode, dev_t dev);
+func Xmknod(t *TLS, pathname uintptr, mode types.Mode_t, dev types.Dev_t) int32 {
+	if __ccgo_strace {
+		trc("t=%v pathname=%v mode=%v dev=%v, (%v:)", t, pathname, mode, dev, origin(2))
+	}
+	if err := unix.Mknod(GoString(pathname), uint32(mode), int(dev)); err != nil {
+		t.setErrno(err)
+		return -1
+	}
+
+	return 0
+}
+
+// int link(const char *oldpath, const char *newpath);
+func Xlink(t *TLS, oldpath, newpath uintptr) int32 {
+	if __ccgo_strace {
+		trc("t=%v oldpath=%v newpath=%v, (%v:)", t, oldpath, newpath, origin(2))
+	}
+	if err := unix.Link(GoString(oldpath), GoString(newpath)); err != nil {
+		t.setErrno(err)
+		return -1
+	}
+
+	return 0
+}
+
+// int __signbitd(double x);
+//
+// The double member of NetBSD's signbit; see X__signbitf.
+func X__signbitd(t *TLS, x float64) int32 {
+	return int32(math.Float64bits(x) >> 63)
 }

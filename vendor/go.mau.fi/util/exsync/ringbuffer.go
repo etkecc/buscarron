@@ -62,24 +62,6 @@ func (rb *RingBuffer[Key, Value]) Iter(callback func(key Key, val Value) error) 
 	return rb.unlockedIter(callback)
 }
 
-func MapRingBuffer[Key comparable, Value, Output any](rb *RingBuffer[Key, Value], callback func(key Key, val Value) (Output, error)) ([]Output, error) {
-	rb.lock.RLock()
-	defer rb.lock.RUnlock()
-	output := make([]Output, 0, rb.size)
-	err := rb.unlockedIter(func(key Key, val Value) error {
-		item, err := callback(key, val)
-		if err != nil {
-			if errors.Is(err, SkipItem) {
-				return nil
-			}
-			return err
-		}
-		output = append(output, item)
-		return nil
-	})
-	return output, err
-}
-
 func (rb *RingBuffer[Key, Value]) Size() int {
 	rb.lock.RLock()
 	defer rb.lock.RUnlock()
@@ -108,6 +90,10 @@ func (rb *RingBuffer[Key, Value]) Get(key Key) (val Value, found bool) {
 func (rb *RingBuffer[Key, Value]) Replace(key Key, val Value) bool {
 	rb.lock.Lock()
 	defer rb.lock.Unlock()
+	return rb.replaceUnlocked(key, val)
+}
+
+func (rb *RingBuffer[Key, Value]) replaceUnlocked(key Key, val Value) bool {
 	end := rb.ptr
 	for i := clamp(end-1, len(rb.data)); i != end; i = clamp(i-1, len(rb.data)) {
 		if rb.data[i].Key == key {
@@ -120,12 +106,26 @@ func (rb *RingBuffer[Key, Value]) Replace(key Key, val Value) bool {
 
 func (rb *RingBuffer[Key, Value]) Push(key Key, val Value) {
 	rb.lock.Lock()
+	rb.pushUnlocked(key, val)
+	rb.lock.Unlock()
+}
+
+func (rb *RingBuffer[Key, Value]) pushUnlocked(key Key, val Value) {
 	rb.data[rb.ptr] = pair[Key, Value]{Key: key, Value: val, Set: true}
 	rb.ptr = (rb.ptr + 1) % len(rb.data)
 	if rb.size < len(rb.data) {
 		rb.size++
 	}
-	rb.lock.Unlock()
+}
+
+func (rb *RingBuffer[Key, Value]) PushOrReplace(key Key, val Value) bool {
+	rb.lock.Lock()
+	defer rb.lock.Unlock()
+	if !rb.replaceUnlocked(key, val) {
+		rb.Push(key, val)
+		return false
+	}
+	return true
 }
 
 func clamp(index, len int) int {

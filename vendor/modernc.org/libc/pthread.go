@@ -55,6 +55,10 @@ type TLS struct {
 	stackHeaderBalance int32
 
 	allocaSeq uintptr // numbers the alloca regions, see TLSCheckpoint
+
+	atExit      []uintptr // atexit handlers, see SetExitUnwind
+	atQuickExit []uintptr // at_quick_exit handlers, see SetExitUnwind
+	exitUnwind  bool
 }
 
 var errno0 int32 // Temp errno for NewTLS
@@ -674,13 +678,18 @@ func Xpthread_key_delete(t *TLS, key pthread.Pthread_key_t) int32 {
 	if __ccgo_strace {
 		trc("t=%v key=%v, (%v:)", t, key, origin(2))
 	}
-	if _, ok := t.kv[key]; ok {
-		delete(t.kv, key)
-		return 0
+	threadsKeysMu.Lock()
+
+	defer threadsKeysMu.Unlock()
+
+	if key == 0 || key > threadKey {
+		return errno.EINVAL
 	}
 
-	panic(todo(""))
-
+	// No destructor runs for the key any more, in any thread.
+	delete(threadKeyDestructors, key)
+	delete(t.kv, key)
+	return 0
 }
 
 // void *pthread_getspecific(pthread_key_t key);
@@ -762,31 +771,47 @@ func Xpthread_exit(t *TLS, value uintptr) {
 	}
 	t.retVal = value
 
-	// At thread exit, if a key value has a non-NULL destructor pointer, and the
-	// thread has a non-NULL value associated with that key, the value of the key
-	// is set to NULL, and then the function pointed to is called with the
-	// previously associated value as its sole argument. The order of destructor
-	// calls is unspecified if more than one destructor exists for a thread when it
-	// exits.
-	for k, v := range t.kv {
-		if v == 0 {
-			continue
-		}
-
-		threadsKeysMu.Lock()
-		destructors := threadKeyDestructors[k]
-		threadsKeysMu.Unlock()
-
-		for _, destructor := range destructors {
-			delete(t.kv, k)
-			panic(todo("%#x", destructor)) //TODO call destructor(v)
-		}
-	}
-
+	t.runKeyDestructors()
 	if !t.started {
 		t.exited()
 	}
 	runtime.Goexit()
+}
+
+// runKeyDestructors calls the destructors of the thread-specific values of t,
+// as POSIX wants at thread exit. A value that is not NULL and whose key has a
+// destructor is set to NULL, and then the destructor is called with it, in no
+// particular order. A destructor may set values again, so this repeats while
+// there are any, up to PTHREAD_DESTRUCTOR_ITERATIONS times.
+func (t *TLS) runKeyDestructors() {
+	const iterations = 4 // PTHREAD_DESTRUCTOR_ITERATIONS
+
+	type call struct{ destructor, value uintptr }
+	for i := 0; i < iterations; i++ {
+		var calls []call
+		threadsKeysMu.Lock()
+		for k, v := range t.kv {
+			destructors := threadKeyDestructors[k]
+			if v == 0 || len(destructors) == 0 {
+				continue
+			}
+
+			delete(t.kv, k)
+			for _, d := range destructors {
+				calls = append(calls, call{d, v})
+			}
+		}
+		threadsKeysMu.Unlock()
+		if len(calls) == 0 {
+			return
+		}
+
+		for _, c := range calls {
+			(*struct {
+				f func(*TLS, uintptr)
+			})(unsafe.Pointer(&struct{ uintptr }{c.destructor})).f(t, c.value)
+		}
+	}
 }
 
 // exited marks the thread of t as exited. A detached thread is forgotten, the

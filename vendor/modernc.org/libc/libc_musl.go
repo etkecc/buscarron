@@ -754,7 +754,7 @@ func Xabort(tls *TLS) {
 	resetSigDfl(SIGABRT)
 	unix.Tgkill(unix.Getpid(), unix.Gettid(), unix.Signal(SIGABRT))
 	unix.Kill(unix.Getpid(), unix.Signal(SIGABRT))
-	panic(todo("unrechable"))
+	panic(todo("unreachable"))
 }
 
 // States of the C lock word *p, as in musl's __lock/__unlock.

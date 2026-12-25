@@ -135,10 +135,20 @@ func Start(main func(*TLS, int32, uintptr) int32) {
 	exit(t, rc, audit)
 }
 
+// void exit(int status);
+//
+// exit runs the atexit handlers of the process, newest first, with t, then the
+// functions registered by AtExit, flushes the stdio streams and ends the
+// process. A handler may register more handlers, which run next. See also
+// SetExitUnwind.
 func Xexit(t *TLS, status int32) {
 	if __ccgo_strace {
 		trc("t=%v status=%v, (%v:)", t, status, origin(2))
 	}
+	if t != nil && t.exitUnwind {
+		t.exitUnwound(status)
+	}
+
 	exit(t, status, false)
 }
 
@@ -153,6 +163,7 @@ func exit(t *TLS, status int32, audit bool) {
 		CoverCReport(buf)
 		buf.Flush()
 	}
+	runProcessExitHandlers(t, &atExitHandlers)
 	for i := len(atExit) - 1; i >= 0; i-- {
 		atExit[i]()
 	}
@@ -168,7 +179,13 @@ func exit(t *TLS, status int32, audit bool) {
 }
 
 // void _exit(int status);
-func X_exit(_ *TLS, status int32) {
+//
+// See also SetExitUnwind.
+func X_exit(t *TLS, status int32) {
+	if t != nil && t.exitUnwind {
+		panic(ExitError{Status: status})
+	}
+
 	if dmesgs {
 		dmesg("%v: EXIT %v", origin(1), status)
 	}
@@ -647,7 +664,7 @@ func X__builtin_unreachable(t *TLS) {
 	if __ccgo_strace {
 		trc("t=%v, (%v:)", t, origin(2))
 	}
-	fmt.Fprintf(os.Stderr, "unrechable\n")
+	fmt.Fprintf(os.Stderr, "unreachable\n")
 	os.Stderr.Sync()
 	Xexit(t, 1)
 }
@@ -1010,6 +1027,34 @@ func X__builtin_isnan(t *TLS, x float64) int32 {
 		trc("t=%v x=%v, (%v:)", t, x, origin(2))
 	}
 	return Bool32(math.IsNaN(x))
+}
+
+// The illumos <math.h> defines signbit(x) as __builtin_signbit(x) != 0 for
+// every floating type.
+//
+// cc/v4 declares no __builtin_signbit*, so a call passes its argument promoted
+// to double: X__builtin_signbitf takes a float64 too. The promotion keeps the
+// sign.
+
+func X__builtin_signbit(t *TLS, x float64) int32 {
+	if __ccgo_strace {
+		trc("t=%v x=%v, (%v:)", t, x, origin(2))
+	}
+	return int32(math.Float64bits(x) >> 63)
+}
+
+func X__builtin_signbitf(t *TLS, x float64) int32 {
+	if __ccgo_strace {
+		trc("t=%v x=%v, (%v:)", t, x, origin(2))
+	}
+	return int32(math.Float64bits(x) >> 63)
+}
+
+func X__builtin_signbitl(t *TLS, x float64) int32 {
+	if __ccgo_strace {
+		trc("t=%v x=%v, (%v:)", t, x, origin(2))
+	}
+	return int32(math.Float64bits(x) >> 63)
 }
 
 func X__builtin_llabs(tls *TLS, a int64) int64 {
@@ -2544,15 +2589,104 @@ func X_IO_putc(t *TLS, c int32, fp uintptr) int32 {
 	return Xputc(t, c, fp)
 }
 
+// The atexit and at_quick_exit handlers of the process.
+var (
+	atExitHandlersMu    sync.Mutex
+	atExitHandlers      []uintptr
+	atQuickExitHandlers []uintptr
+)
+
+// runProcessExitHandlers calls the C functions in *list, newest first, with
+// tls, removing each before calling it. A handler may register more handlers,
+// which run next, so no lock is held while one runs.
+func runProcessExitHandlers(tls *TLS, list *[]uintptr) {
+	if tls == nil {
+		tls = NewTLS()
+	}
+	for {
+		atExitHandlersMu.Lock()
+		n := len(*list)
+		if n == 0 {
+			atExitHandlersMu.Unlock()
+			return
+		}
+
+		f := (*list)[n-1]
+		*list = (*list)[:n-1]
+		atExitHandlersMu.Unlock()
+		(*(*func(*TLS))(unsafe.Pointer(&struct{ uintptr }{f})))(tls)
+	}
+}
+
 // int atexit(void (*function)(void));
+//
+// atexit registers function with the process, or with t under SetExitUnwind.
 func Xatexit(t *TLS, function uintptr) int32 {
 	if __ccgo_strace {
 		trc("t=%v function=%v, (%v:)", t, function, origin(2))
 	}
-	AtExit(func() {
-		(*struct{ f func(*TLS) })(unsafe.Pointer(&struct{ uintptr }{function})).f(t)
-	})
+	if t != nil && t.exitUnwind {
+		t.atExit = append(t.atExit, function)
+		return 0
+	}
+
+	atExitHandlersMu.Lock()
+	atExitHandlers = append(atExitHandlers, function)
+	atExitHandlersMu.Unlock()
 	return 0
+}
+
+// int at_quick_exit(void (*function)(void));
+//
+// at_quick_exit registers function with the process, which has room for 32
+// handlers, as in musl, or with t under SetExitUnwind.
+func Xat_quick_exit(t *TLS, function uintptr) int32 {
+	if __ccgo_strace {
+		trc("t=%v function=%v, (%v:)", t, function, origin(2))
+	}
+	if t != nil && t.exitUnwind {
+		t.atQuickExit = append(t.atQuickExit, function)
+		return 0
+	}
+
+	atExitHandlersMu.Lock()
+
+	defer atExitHandlersMu.Unlock()
+
+	if len(atQuickExitHandlers) == 32 {
+		return -1
+	}
+
+	atQuickExitHandlers = append(atQuickExitHandlers, function)
+	return 0
+}
+
+// void quick_exit(int status);
+//
+// quick_exit runs the at_quick_exit handlers of the process, newest first,
+// with t, and ends the process without flushing the stdio streams. See also
+// SetExitUnwind.
+func Xquick_exit(t *TLS, status int32) {
+	if __ccgo_strace {
+		trc("t=%v status=%v, (%v:)", t, status, origin(2))
+	}
+	if t != nil && t.exitUnwind {
+		t.runExitHandlers(&t.atQuickExit)
+		panic(ExitError{Status: status})
+	}
+
+	runProcessExitHandlers(t, &atQuickExitHandlers)
+	X_exit(nil, status)
+}
+
+// void _Exit(int status);
+//
+// See also SetExitUnwind.
+func X_Exit(t *TLS, status int32) {
+	if __ccgo_strace {
+		trc("t=%v status=%v, (%v:)", t, status, origin(2))
+	}
+	X_exit(t, status)
 }
 
 // int vasprintf(char **strp, const char *fmt, va_list ap);

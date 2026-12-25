@@ -74,6 +74,7 @@ func (o *order) execute(ctx context.Context) (htmlResponse, matrixMessage string
 	o.generateFollowup(ctx, questions, delegation, dns, countQ)
 
 	go o.toGP(ctx, hosts) //nolint:errcheck // no need to wait
+	go o.toCS(ctx)
 	go o.sendFollowup(ctx)
 
 	if countQ > 0 {

@@ -100,7 +100,7 @@ func todo(s string, args ...interface{}) string { //TODO-
 	fmt.Fprintf(os.Stdout, "%s\n", r)
 	os.Stdout.Sync()
 	os.Exit(1)
-	panic("unrechable")
+	panic("unreachable")
 }
 
 var coverPCs [1]uintptr //TODO not concurrent safe

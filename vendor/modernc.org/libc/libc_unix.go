@@ -47,6 +47,10 @@ var (
 	signalCh   chan os.Signal
 	signalTls  *TLS
 	signalInit sync.Once
+
+	// signalFlags holds the sa_flags of each signal's handler, guarded by
+	// signalsMu like signals. signal sets them to zero.
+	signalFlags [signal.NSIG]int32
 )
 
 func startSignalHandler() {
@@ -55,18 +59,100 @@ func startSignalHandler() {
 	go func() {
 		for sig := range signalCh {
 			if s, ok := sig.(unix.Signal); ok {
-				signum := int32(s)
-				signalsMu.Lock()
-				handler := signals[signum]
-				signalsMu.Unlock()
-				if handler != 0 && handler != signal.SIG_DFL && handler != signal.SIG_IGN {
-					var f func(*TLS, int32)
-					*(*uintptr)(unsafe.Pointer(&f)) = handler
-					f(signalTls, signum)
-				}
+				runSignalHandler(signalTls, int32(s))
 			}
 		}
 	}()
+}
+
+// runSignalHandler calls the C handler installed for signum with signal or
+// sigaction, on t, and reports whether there was one. SA_RESETHAND restores
+// the default action first, SA_SIGINFO selects the three argument form.
+func runSignalHandler(t *TLS, signum int32) bool {
+	if signum <= 0 || signum >= signal.NSIG {
+		return false
+	}
+
+	signalsMu.Lock()
+	handler := signals[signum]
+	flags := signalFlags[signum]
+	isFunc := handler != 0 && handler != signal.SIG_DFL && handler != signal.SIG_IGN
+	if isFunc && flags&signal.SA_RESETHAND != 0 {
+		signals[signum] = signal.SIG_DFL
+		signalFlags[signum] = 0
+		gosignal.Reset(unix.Signal(signum))
+	}
+	signalsMu.Unlock()
+	if !isFunc {
+		return false
+	}
+
+	if flags&signal.SA_SIGINFO == 0 {
+		var f func(*TLS, int32)
+		*(*uintptr)(unsafe.Pointer(&f)) = handler
+		f(t, signum)
+		return true
+	}
+
+	// si_signo is the first member of siginfo_t on every port.
+	info := Xcalloc(t, 1, types.Size_t(unsafe.Sizeof(signal.Siginfo_t{})))
+	if info != 0 {
+		*(*int32)(unsafe.Pointer(info)) = signum
+	}
+	var f func(*TLS, int32, uintptr, uintptr)
+	*(*uintptr)(unsafe.Pointer(&f)) = handler
+	f(t, signum, info, 0)
+	Xfree(t, info)
+	return true
+}
+
+// fprintf writes b, the output of a printf family function, to stream. It goes
+// through fwrite, which sets the error indicator of stream and errno when the
+// write fails. It returns len(b), or -1 after an output error, as C wants.
+func fprintf(t *TLS, stream uintptr, b []byte) int32 {
+	if len(b) == 0 {
+		return 0
+	}
+
+	n := Xfwrite(t, uintptr(unsafe.Pointer(&b[0])), 1, types.Size_t(len(b)), stream)
+	runtime.KeepAlive(b)
+	if int(n) != len(b) {
+		return -1
+	}
+
+	return int32(n)
+}
+
+// raiseSignal implements raise. A handler installed with signal or sigaction
+// runs on t before raiseSignal returns, as C wants, and not later on the
+// goroutine that receives the signals. An ignored signal is dropped. Without a
+// handler the signal goes to the process, so that its default action applies.
+func raiseSignal(t *TLS, sig int32) int32 {
+	switch {
+	case sig == 0:
+		// The null signal only checks that the target exists.
+		return 0
+	case sig < 0 || sig >= signal.NSIG:
+		t.setErrno(errno.EINVAL)
+		return -1
+	}
+
+	signalsMu.Lock()
+	handler := signals[sig]
+	signalsMu.Unlock()
+	switch {
+	case handler == signal.SIG_IGN:
+		return 0
+	case handler != 0 && handler != signal.SIG_DFL && runSignalHandler(t, sig):
+		return 0
+	}
+
+	if err := unix.Kill(unix.Getpid(), unix.Signal(sig)); err != nil {
+		t.setErrno(err)
+		return -1
+	}
+
+	return 0
 }
 
 // sighandler_t signal(int signum, sighandler_t handler);
@@ -81,6 +167,7 @@ func Xsignal(t *TLS, signum int32, handler uintptr) uintptr { //TODO use sigacti
 
 	r := signals[signum]
 	signals[signum] = handler
+	signalFlags[signum] = 0
 	switch handler {
 	case signal.SIG_DFL:
 		gosignal.Reset(unix.Signal(signum))
@@ -93,11 +180,16 @@ func Xsignal(t *TLS, signum int32, handler uintptr) uintptr { //TODO use sigacti
 }
 
 // void rewind(FILE *stream);
+//
+// rewind is (void)fseek(stream, 0, SEEK_SET), except that it also clears the
+// error indicator (C11 7.21.9.2), even when the seek fails, as on a pipe. The
+// BSD libcs and musl do the same.
 func Xrewind(t *TLS, stream uintptr) {
 	if __ccgo_strace {
 		trc("t=%v stream=%v, (%v:)", t, stream, origin(2))
 	}
 	Xfseek(t, stream, 0, stdio.SEEK_SET)
+	Xclearerr(t, stream)
 }
 
 // int putchar(int c);
@@ -187,22 +279,6 @@ func pathconf(t *TLS, name int32) long {
 
 	t.setErrno(errno.EINVAL)
 	return -1
-}
-
-// ssize_t recvfrom(int sockfd, void *buf, size_t len, int flags, struct sockaddr *src_addr, socklen_t *addrlen);
-func Xrecvfrom(t *TLS, sockfd int32, buf uintptr, len types.Size_t, flags int32, src_addr, addrlen uintptr) types.Ssize_t {
-	if __ccgo_strace {
-		trc("t=%v sockfd=%v buf=%v len=%v flags=%v addrlen=%v, (%v:)", t, sockfd, buf, len, flags, addrlen, origin(2))
-	}
-	panic(todo(""))
-}
-
-// ssize_t sendto(int sockfd, const void *buf, size_t len, int flags, const struct sockaddr *dest_addr, socklen_t addrlen);
-func Xsendto(t *TLS, sockfd int32, buf uintptr, len types.Size_t, flags int32, src_addr uintptr, addrlen socklen_t) types.Ssize_t {
-	if __ccgo_strace {
-		trc("t=%v sockfd=%v buf=%v len=%v flags=%v src_addr=%v addrlen=%v, (%v:)", t, sockfd, buf, len, flags, src_addr, addrlen, origin(2))
-	}
-	panic(todo(""))
 }
 
 // void srand48(long int seedval);

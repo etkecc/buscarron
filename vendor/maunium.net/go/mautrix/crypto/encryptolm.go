@@ -8,7 +8,7 @@ package crypto
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 
 	"maunium.net/go/mautrix"
@@ -84,7 +84,6 @@ func (mach *OlmMachine) EncryptToDevices(ctx context.Context, eventType event.Ty
 func (mach *OlmMachine) encryptOlmEvent(ctx context.Context, session *OlmSession, recipient *id.Device, evtType event.Type, content event.Content) *event.EncryptedEventContent {
 	evt := &DecryptedOlmEvent{
 		Sender:           mach.Client.UserID,
-		SenderDeviceID:   mach.Client.DeviceID,
 		SenderDeviceKeys: mach.getKeysForOlmMessage(ctx),
 		Keys:             OlmEventKeys{Ed25519: mach.account.SigningKey()},
 		Recipient:        recipient.UserID,
@@ -180,8 +179,12 @@ func (mach *OlmMachine) createOutboundSessions(ctx context.Context, input map[id
 				log.Warn().Msg("Unexpected key ID algorithm in one-time key response")
 				continue
 			}
-			identity := input[userID][deviceID]
-			if ok, err := signatures.VerifySignatureJSON(oneTimeKey.RawData, userID, deviceID.String(), identity.SigningKey); err != nil {
+			identity, ok := input[userID][deviceID]
+			if !ok {
+				log.Warn().Msg("Received one-time key for device we didn't request")
+				continue
+			}
+			if ok, err := signatures.VerifySignatureJSON(&oneTimeKey, userID, deviceID.String(), identity.SigningKey); err != nil {
 				log.Error().Err(err).Msg("Failed to verify signature of one-time key")
 			} else if !ok {
 				log.Warn().Msg("One-time key has invalid signature from device")

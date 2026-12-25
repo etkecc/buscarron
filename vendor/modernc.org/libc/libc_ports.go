@@ -12,6 +12,7 @@ import (
 	"bufio"
 	"io"
 	"math/rand/v2"
+	"os"
 	"runtime"
 	"strconv"
 	"sync"
@@ -201,6 +202,37 @@ var (
 	fileLocksCond = sync.NewCond(&fileLocksMu)
 	fileLocks     = map[uintptr]*fileLock{}
 )
+
+// ReleaseFileLocks releases the stdio FILE locks that the C thread of tls
+// still holds after a panic unwound its frames, typically a fault in C code
+// recovered under debug.SetPanicOnFault. A FILE locked by flockfile or
+// ftrylockfile when the panic struck stays locked otherwise, and every later
+// flockfile of it by another thread waits forever.
+//
+// It releases the flockfile and ftrylockfile locks of tls, whatever their
+// count, and wakes the C threads waiting for them. FILEs locked by other TLSs
+// are left alone. The stdio functions take no lock that outlives them: on
+// darwin each holds the FILE's own lock while it runs and releases it as the
+// panic unwinds it, and the other ports do not lock FILEs in stdio functions.
+//
+// Call it on the goroutine that owns tls, after the panic is recovered and
+// before tls.Close.
+func (tls *TLS) ReleaseFileLocks() {
+	fileLocksMu.Lock()
+
+	defer fileLocksMu.Unlock()
+
+	released := false
+	for f, l := range fileLocks {
+		if l.owner == tls {
+			delete(fileLocks, f)
+			released = true
+		}
+	}
+	if released {
+		fileLocksCond.Broadcast()
+	}
+}
 
 // tryLockFile takes the flockfile lock of f for t and reports whether it did.
 // fileLocksMu must be held.
@@ -566,4 +598,218 @@ func strerrorText(errnum int32) (s string, known bool) {
 	}
 
 	return strerrorUnknown, false
+}
+
+// strsignalBuf is the static buffer strsignal returns.
+var strsignalBuf [64]byte
+
+// char *strsignal(int sig);
+//
+// The texts are the system libc's, see strsignalText. illumos returns NULL for
+// an unknown sig.
+func Xstrsignal(t *TLS, sig int32) uintptr {
+	if __ccgo_strace {
+		trc("t=%v sig=%v, (%v:)", t, sig, origin(2))
+	}
+	s, ok := strsignalText(sig)
+	if !ok {
+		return 0
+	}
+
+	n := copy(strsignalBuf[:len(strsignalBuf)-1], s)
+	strsignalBuf[n] = 0
+	return uintptr(unsafe.Pointer(&strsignalBuf[0]))
+}
+
+// void psignal(int sig, const char *s);
+//
+// psignal writes s, ": " and the text of sig to stderr, without stdio. An empty
+// or NULL s leaves out the prefix.
+func Xpsignal(t *TLS, sig int32, s uintptr) {
+	if __ccgo_strace {
+		trc("t=%v sig=%v s=%v, (%v:)", t, sig, s, origin(2))
+	}
+	writeStderrMsg(s, psignalText(sig))
+}
+
+// writeStderrMsg writes prefix, ": ", msg and a newline to stderr in one write,
+// as psignal and herror do. An empty or NULL prefix leaves out the first two.
+func writeStderrMsg(prefix uintptr, msg string) {
+	var b []byte
+	if prefix != 0 && *(*byte)(unsafe.Pointer(prefix)) != 0 {
+		b = append(b, GoString(prefix)...)
+		b = append(b, ": "...)
+	}
+	b = append(b, msg...)
+	b = append(b, '\n')
+	os.Stderr.Write(b)
+}
+
+// The hstrerror texts, the same on every port (C probes, 2026-12-23). They end
+// in a NUL, so hstrerror can return them as C strings.
+var hstrerrorTexts = [...]string{
+	0: "Resolver Error 0 (no error)\x00",
+	1: "Unknown host\x00",
+	2: "Host name lookup failure\x00",
+	3: "Unknown server error\x00",
+	4: "No address associated with name\x00",
+}
+
+const (
+	hstrerrorInternal = "Resolver internal error\x00"
+	hstrerrorUnknown  = "Unknown resolver error\x00"
+)
+
+// hstrerrorText returns hstrerror(err), with its trailing NUL.
+func hstrerrorText(err int32) string {
+	switch {
+	case err < 0:
+		return hstrerrorInternal
+	case int(err) < len(hstrerrorTexts):
+		return hstrerrorTexts[err]
+	default:
+		return hstrerrorUnknown
+	}
+}
+
+// const char *hstrerror(int err);
+func Xhstrerror(t *TLS, err int32) uintptr {
+	if __ccgo_strace {
+		trc("t=%v err=%v, (%v:)", t, err, origin(2))
+	}
+	return uintptr(unsafe.Pointer(unsafe.StringData(hstrerrorText(err))))
+}
+
+// void herror(const char *s);
+//
+// herror writes s, ": " and hstrerror(h_errno) to stderr, like psignal.
+func Xherror(t *TLS, s uintptr) {
+	if __ccgo_strace {
+		trc("t=%v s=%v, (%v:)", t, s, origin(2))
+	}
+	msg := hstrerrorText(*(*int32)(unsafe.Pointer(X__h_errno_location(t))))
+	writeStderrMsg(s, msg[:len(msg)-1])
+}
+
+// void *mempcpy(void *dest, const void *src, size_t n);
+//
+// mempcpy is memcpy, but it returns a pointer to the byte after the last one
+// written.
+func Xmempcpy(t *TLS, dest, src uintptr, n types.Size_t) uintptr {
+	if __ccgo_strace {
+		trc("t=%v dest=%v src=%v n=%v, (%v:)", t, dest, src, n, origin(2))
+	}
+	Xmemcpy(t, dest, src, n)
+	return dest + uintptr(n)
+}
+
+var (
+	// char *optarg;
+	Xoptarg uintptr
+	// int optind;
+	Xoptind int32 = 1
+	// int opterr;
+	Xopterr int32 = 1
+	// int optopt;
+	Xoptopt int32
+	// int optreset;
+	Xoptreset int32
+
+	getoptPos   int32
+	getoptState = getoptVars{&Xoptarg, &Xoptind, &Xopterr, &Xoptopt, &Xoptreset, &getoptPos, getoptMsg}
+)
+
+// getoptMsg writes a getopt error message to stderr, see getoptVars.msg.
+func getoptMsg(t *TLS, a uintptr, b string, c uintptr, l int) {
+	var s []byte
+	if a != 0 {
+		s = append(s, GoString(a)...)
+	}
+	s = append(s, b...)
+	s = append(s, unsafe.Slice((*byte)(unsafe.Pointer(c)), l)...)
+	s = append(s, '\n')
+	p := Xmalloc(t, types.Size_t(len(s)))
+	if p == 0 {
+		return
+	}
+
+	copy(unsafe.Slice((*byte)(unsafe.Pointer(p)), len(s)), s)
+	Xfwrite(t, p, 1, types.Size_t(len(s)), Xstderr)
+	Xfree(t, p)
+}
+
+// int getopt(int argc, char * const argv[], const char *optstring);
+func Xgetopt(t *TLS, argc int32, argv, optstring uintptr) int32 {
+	if __ccgo_strace {
+		trc("t=%v argc=%v argv=%v optstring=%v, (%v:)", t, argc, argv, optstring, origin(2))
+	}
+	return getoptState.getopt(t, argc, argv, optstring)
+}
+
+// int getopt_long(int argc, char * const argv[], const char *optstring, const struct option *longopts, int *longindex);
+func Xgetopt_long(t *TLS, argc int32, argv, optstring, longopts, longindex uintptr) int32 {
+	if __ccgo_strace {
+		trc("t=%v argc=%v argv=%v optstring=%v longopts=%v longindex=%v, (%v:)", t, argc, argv, optstring, longopts, longindex, origin(2))
+	}
+	return getoptState.getoptLong(t, argc, argv, optstring, longopts, longindex, false)
+}
+
+// int getopt_long_only(int argc, char * const argv[], const char *optstring, const struct option *longopts, int *longindex);
+func Xgetopt_long_only(t *TLS, argc int32, argv, optstring, longopts, longindex uintptr) int32 {
+	if __ccgo_strace {
+		trc("t=%v argc=%v argv=%v optstring=%v longopts=%v longindex=%v, (%v:)", t, argc, argv, optstring, longopts, longindex, origin(2))
+	}
+	return getoptState.getoptLong(t, argc, argv, optstring, longopts, longindex, true)
+}
+
+// int inet_aton(const char *cp, struct in_addr *inp);
+func Xinet_aton(t *TLS, cp, inp uintptr) int32 {
+	if __ccgo_strace {
+		trc("t=%v cp=%v inp=%v, (%v:)", t, cp, inp, origin(2))
+	}
+	a, ok := inetAton(cp)
+	if !ok {
+		return 0
+	}
+
+	*(*[4]byte)(unsafe.Pointer(inp)) = a
+	return 1
+}
+
+// int lchown(const char *pathname, uid_t owner, gid_t group);
+func Xlchown(t *TLS, pathname uintptr, owner types.Uid_t, group types.Gid_t) int32 {
+	if __ccgo_strace {
+		trc("t=%v pathname=%v owner=%v group=%v, (%v:)", t, pathname, owner, group, origin(2))
+	}
+	if err := unix.Lchown(GoString(pathname), int(int32(owner)), int(int32(group))); err != nil {
+		t.setErrno(err)
+		return -1
+	}
+
+	return 0
+}
+
+// int truncate(const char *path, off_t length);
+func Xtruncate(t *TLS, path uintptr, length types.Off_t) int32 {
+	if __ccgo_strace {
+		trc("t=%v path=%v length=%v, (%v:)", t, path, length, origin(2))
+	}
+	if err := unix.Truncate(GoString(path), int64(length)); err != nil {
+		t.setErrno(err)
+		return -1
+	}
+
+	return 0
+}
+
+// timespecs converts the two struct timespec at p, a null p means now.
+func timespecs(p uintptr) []unix.Timespec {
+	if p == 0 {
+		return nil
+	}
+
+	return []unix.Timespec{
+		*(*unix.Timespec)(unsafe.Pointer(p)),
+		*(*unix.Timespec)(unsafe.Pointer(p + unsafe.Sizeof(unix.Timespec{}))),
+	}
 }
