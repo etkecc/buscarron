@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build (linux && (amd64 || arm64)) || (darwin && arm64)
+//go:build (linux && (amd64 || arm64)) || (darwin && arm64) || (windows && amd64)
 
 package libc // import "modernc.org/libc"
 
@@ -43,6 +43,8 @@ const (
 	abi0SigPPS_S                // ssize_t f(void*, char*, size_t)
 	abi0SigPPI_I                // int f(void*, off_t*, int)
 	abi0SigPLI_L                // int64_t f(void*, int64_t, int): funopen's seekfn
+	abi0SigP_U                  // unsigned f(void*): the thread start of _beginthreadex and CreateThread
+	abi0SigPV_U                 // void f(void*), called as unsigned f(void*) returning 0: _beginthread's
 )
 
 type abi0Key struct {
@@ -92,6 +94,10 @@ func abi0Callback(entry uintptr, sig abi0Sig) (r uintptr) {
 		f = func(tls *TLS, a, b uintptr, c int32) int32 { return abi0CallPPI_I(tls, a, b, c, entry) }
 	case abi0SigPLI_L:
 		f = func(tls *TLS, a uintptr, b int64, c int32) int64 { return abi0CallPLI_L(tls, a, b, c, entry) }
+	case abi0SigP_U:
+		f = func(tls *TLS, a uintptr) uint32 { return uint32(abi0CallP_I(tls, a, entry)) }
+	case abi0SigPV_U:
+		f = func(tls *TLS, a uintptr) uint32 { abi0CallP(tls, a, entry); return 0 }
 	default:
 		panic(todo("", sig))
 	}

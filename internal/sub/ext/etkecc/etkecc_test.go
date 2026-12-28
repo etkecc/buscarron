@@ -5,6 +5,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -60,7 +61,7 @@ func (s *EtkeccSuite) SetupSuite() {
 }
 
 func (s *EtkeccSuite) SetupTest() {
-	s.ext.crypter = nil // golden suite tests the plaintext path; the encrypted path sets it explicitly
+	s.ext.crypter = nil
 }
 
 func (s *EtkeccSuite) TearDownTest() {
@@ -494,6 +495,7 @@ func (s *EtkeccSuite) TestPassword() {
 }
 
 func (s *EtkeccSuite) TestExecute() {
+	encRe := regexp.MustCompile(`ENCv1\[[^\[\]]*\]`)
 	for _, test := range s.cases {
 		s.Run(test.name, func() {
 			expectedQ, expectedF, expectedO, expectedV := s.expected(test.name)
@@ -501,6 +503,7 @@ func (s *EtkeccSuite) TestExecute() {
 
 			var actualQ, actualF, actualO, actualV string
 			_, actualQ, files := s.ext.Execute(context.TODO(), s.v, &config.Form{Name: test.name}, test.submission)
+			actualQ = encRe.ReplaceAllLiteralString(actualQ, "[encv1]")
 			for _, file := range files {
 				switch file.FileName {
 				case "followup.md":

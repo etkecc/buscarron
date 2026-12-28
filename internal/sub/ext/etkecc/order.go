@@ -270,6 +270,9 @@ func (o *order) preprocessSSH(ctx context.Context) {
 	pub = strings.TrimSpace(pub) + " etke.cc"
 	privName := "sshkey.priv"
 	if o.encrypting() {
+		if o.has("ssh-password") {
+			o.data["ssh-password"] = o.encrypt(o.get("ssh-password"))
+		}
 		priv = o.encrypt(priv)
 		privName = "sshenc.priv"
 	}
