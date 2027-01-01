@@ -9,15 +9,23 @@ import (
 	"strings"
 )
 
-const charset = "abcdedfghijklmnopqrstABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" // a-z A-Z 0-9
-var charsetlen = big.NewInt(57)
+const (
+	charset       = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" // a-z A-Z 0-9
+	defaultLength = 64
+)
+
+var charsetlen = big.NewInt(int64(len(charset)))
 
 // Password generates secure password
 func Password(length int) string {
+	if length <= 0 {
+		length = defaultLength
+	}
+
 	var password strings.Builder
 
-	for i := 0; i < length; i++ {
-		index, _ := rand.Int(rand.Reader, charsetlen)
+	for range length {
+		index, _ := rand.Int(rand.Reader, charsetlen) //nolint:errcheck // if reader errors here, you have bigger problems
 		password.WriteByte(charset[index.Int64()])
 	}
 
@@ -32,14 +40,22 @@ func Passphrase(sharedSecret, salt string) string {
 
 // Base64Bytes generates secure bytes with the given length and returns it as a base64 string
 func Base64Bytes(length int) string {
+	if length <= 0 {
+		length = defaultLength
+	}
+
 	randomBytes := make([]byte, length)
-	rand.Read(randomBytes) //nolint:errcheck // nothing could be done anyway
+	rand.Read(randomBytes)
 	return base64.StdEncoding.EncodeToString(randomBytes)
 }
 
 // HexBytes generates secure bytes with the given length and returns it as a hex string
 func HexBytes(length int) string {
+	if length <= 0 {
+		length = defaultLength
+	}
+
 	randomBytes := make([]byte, length)
-	rand.Read(randomBytes) //nolint:errcheck // nothing could be done anyway
+	rand.Read(randomBytes)
 	return hex.EncodeToString(randomBytes)
 }

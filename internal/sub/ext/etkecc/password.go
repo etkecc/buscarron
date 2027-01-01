@@ -4,7 +4,6 @@ import (
 	"os"
 	"strconv"
 
-	"github.com/charmbracelet/keygen"
 	"github.com/etkecc/go-kit"
 	"github.com/etkecc/go-secgen"
 )
@@ -81,11 +80,12 @@ func (o *order) keygenWithPassphrase() (pub, priv string) {
 	}
 	salt := kit.Hash(o.domain)
 	passphrase := secgen.Passphrase(os.Getenv("ETKE_SHARED_SECRET"), salt)
-	keypair, err := keygen.New("", keygen.WithPassphrase(passphrase), keygen.WithKeyType(keygen.Ed25519))
+	var err error
+	pub, priv, err = secgen.KeypairWithPassphrase(passphrase)
 	if err != nil {
 		return "", ""
 	}
-	return keypair.AuthorizedKey(), string(keypair.RawProtectedPrivateKey())
+	return pub, priv
 }
 
 func (o *order) dkimgen() (record, priv string) {

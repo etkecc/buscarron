@@ -21,9 +21,6 @@ github.com/VictoriaMetrics/metrics
 ## explicit
 github.com/aymerick/douceur/css
 github.com/aymerick/douceur/parser
-# github.com/charmbracelet/keygen v0.5.4
-## explicit; go 1.24.0
-github.com/charmbracelet/keygen
 # github.com/dustin/go-humanize v1.1.0
 ## explicit; go 1.21
 github.com/dustin/go-humanize
@@ -62,8 +59,8 @@ github.com/etkecc/go-psd
 # github.com/etkecc/go-redmine v0.0.0-20261115145911-b6923a80fe6e
 ## explicit; go 1.26.0
 github.com/etkecc/go-redmine
-# github.com/etkecc/go-secgen v1.4.0
-## explicit; go 1.19
+# github.com/etkecc/go-secgen v1.5.0
+## explicit; go 1.26.0
 github.com/etkecc/go-secgen
 # github.com/etkecc/go-trysmtp v1.1.5
 ## explicit; go 1.17
@@ -171,9 +168,6 @@ github.com/mattn/go-sqlite3
 ## explicit; go 1.19
 github.com/microcosm-cc/bluemonday
 github.com/microcosm-cc/bluemonday/css
-# github.com/mikesmitty/edkey v0.0.0-20170222072505-3356ea4e686a
-## explicit
-github.com/mikesmitty/edkey
 # github.com/mitchellh/mapstructure v1.5.0
 ## explicit; go 1.14
 github.com/mitchellh/mapstructure
@@ -214,7 +208,7 @@ github.com/stretchr/testify/suite
 # github.com/swaggo/swag v1.16.3
 ## explicit; go 1.18
 github.com/swaggo/swag
-# github.com/tidwall/gjson v1.22.2
+# github.com/tidwall/gjson v1.22.4
 ## explicit; go 1.23
 github.com/tidwall/gjson
 # github.com/tidwall/match v1.2.3
@@ -223,7 +217,7 @@ github.com/tidwall/match
 # github.com/tidwall/pretty v1.4.0
 ## explicit; go 1.18
 github.com/tidwall/pretty
-# github.com/tidwall/sjson v1.2.12
+# github.com/tidwall/sjson v1.2.14
 ## explicit; go 1.23
 github.com/tidwall/sjson
 # github.com/valyala/fastrand v1.1.0
@@ -276,7 +270,6 @@ golang.org/x/crypto/chacha20
 golang.org/x/crypto/cryptobyte
 golang.org/x/crypto/cryptobyte/asn1
 golang.org/x/crypto/curve25519
-golang.org/x/crypto/ed25519
 golang.org/x/crypto/hkdf
 golang.org/x/crypto/internal/alias
 golang.org/x/crypto/internal/poly1305

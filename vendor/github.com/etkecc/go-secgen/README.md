@@ -4,7 +4,7 @@ Secrets generator, supported types:
 
 * Passwords
 * Random bytes
-* ED25519 SSH keypairs
+* ECDSA P-384 SSH keypairs
 
 Simple go environment variables reader, for env-based configs
 
@@ -16,4 +16,5 @@ randomBytes := secgen.Base64Bytes(64)
 
 // ssh key
 publicSSHkey, privateSSHkey, err := secgen.Keypair()
+publicSSHkey, privateSSHkey, err := secgen.KeypairWithPassphrase("passphrase")
 ```

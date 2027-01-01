@@ -4,7 +4,6 @@ go 1.26.0
 
 require (
 	github.com/VictoriaMetrics/metrics v1.45.1
-	github.com/charmbracelet/keygen v0.5.4
 	github.com/etkecc/go-apm/v2 v2.0.1
 	github.com/etkecc/go-echo-basic-auth/v2 v2.0.0
 	github.com/etkecc/go-env v1.3.1
@@ -15,7 +14,7 @@ require (
 	github.com/etkecc/go-pricify v1.1.0
 	github.com/etkecc/go-psd v0.0.0-20260905184442-528a2412f8ff
 	github.com/etkecc/go-redmine v0.0.0-20261115145911-b6923a80fe6e
-	github.com/etkecc/go-secgen v1.4.0
+	github.com/etkecc/go-secgen v1.5.0
 	github.com/etkecc/go-validator/v2 v2.2.8
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/labstack/echo/v5 v5.5.0
@@ -56,17 +55,16 @@ require (
 	github.com/mattn/go-colorable v0.1.16 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/mattn/go-sqlite3 v1.14.55 // indirect
-	github.com/mikesmitty/edkey v0.0.0-20170222072505-3356ea4e686a // indirect
 	github.com/mitchellh/mapstructure v1.5.0 // indirect
 	github.com/ncruces/go-strftime v1.3.0 // indirect
 	github.com/nixys/nxs-go-redmine/v5 v5.1.1 // indirect
 	github.com/petermattis/goid v0.0.0-20261228125931-fce0e5ba4d8e // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/stretchr/objx v0.5.3 // indirect
-	github.com/tidwall/gjson v1.22.2 // indirect
+	github.com/tidwall/gjson v1.22.4 // indirect
 	github.com/tidwall/match v1.2.3 // indirect
 	github.com/tidwall/pretty v1.4.0 // indirect
-	github.com/tidwall/sjson v1.2.12 // indirect
+	github.com/tidwall/sjson v1.2.14 // indirect
 	github.com/valyala/fastrand v1.1.0 // indirect
 	github.com/valyala/histogram v1.2.0 // indirect
 	github.com/yuin/goldmark v1.8.8 // indirect
