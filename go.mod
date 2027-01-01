@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/VictoriaMetrics/metrics v1.45.1
 	github.com/charmbracelet/keygen v0.5.4
-	github.com/etkecc/go-apm/v2 v2.0.0
+	github.com/etkecc/go-apm/v2 v2.0.1
 	github.com/etkecc/go-echo-basic-auth/v2 v2.0.0
 	github.com/etkecc/go-env v1.3.1
 	github.com/etkecc/go-healthchecks/v2 v2.4.1

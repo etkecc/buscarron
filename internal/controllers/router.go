@@ -3,10 +3,9 @@ package controllers
 import (
 	"context"
 	"errors"
-	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
-	"time"
 
 	apm "github.com/etkecc/go-apm/v2"
 	echobasicauth "github.com/etkecc/go-echo-basic-auth/v2"
@@ -20,8 +19,6 @@ import (
 	"github.com/etkecc/buscarron/internal/sub/ext/common"
 	"github.com/etkecc/buscarron/internal/utils"
 )
-
-const logTimeFormat = "2/Jan/2006:15:04:05 -0700"
 
 // FormHandler for web server
 type FormHandler interface {
@@ -54,28 +51,26 @@ func ConfigureRouter(e *echo.Echo, cfg *Config) {
 		Skipper: func(c *echo.Context) bool {
 			return slices.Contains(donotban, c.Request().URL.Path)
 		},
-		LogMethod:       true,
-		LogURIPath:      true,
-		LogProtocol:     true,
-		LogRemoteIP:     true,
-		LogReferer:      true,
-		LogUserAgent:    true,
-		LogStatus:       true,
-		LogResponseSize: true,
-		HandleError:     true,
+		LogMethod:   true,
+		LogURIPath:  true,
+		LogRemoteIP: true,
+		LogStatus:   true,
+		HandleError: true,
 		LogValuesFunc: func(c *echo.Context, v middleware.RequestLoggerValues) error {
-			if v.Status >= http.StatusInternalServerError {
-				c.Logger().Error("request failed", "status", v.Status, "path", v.URIPath, "error", v.Error)
+			attrs := []slog.Attr{
+				slog.String("method", v.Method),
+				slog.String("path", v.URIPath),
+				slog.Int("status", v.Status),
+				slog.String("ip", kit.AnonymizeIP(v.RemoteIP)),
 			}
-			c.Logger().Info(fmt.Sprintf(`%s - - [%s] %q %d %d %q %q`,
-				kit.AnonymizeIP(v.RemoteIP),
-				time.Now().Format(logTimeFormat),
-				v.Method+" "+v.URIPath+" "+v.Protocol,
-				v.Status,
-				max(v.ResponseSize, 0),
-				v.Referer,
-				v.UserAgent,
-			))
+			level := slog.LevelInfo
+			if v.Status >= http.StatusInternalServerError {
+				level = slog.LevelError
+				if v.Error != nil {
+					attrs = append(attrs, slog.Any("error", v.Error))
+				}
+			}
+			c.Logger().LogAttrs(c.Request().Context(), level, "request", attrs...)
 			return nil
 		},
 	}))

@@ -191,10 +191,13 @@ func TestRouterBasics(t *testing.T) {
 
 	// only the routes outside the ban/logging skipper are access-logged
 	require.Eventually(t, func() bool {
-		return strings.Contains(unescapeLog(sink.String()), `"GET /deep/nope HTTP/1.1" 404`)
+		logs := unescapeLog(sink.String())
+		return strings.Contains(logs, "msg=request") &&
+			strings.Contains(logs, "path=/deep/nope") &&
+			strings.Contains(logs, "status=404")
 	}, 2*time.Second, 10*time.Millisecond)
-	require.NotContains(t, unescapeLog(sink.String()), "GET /_health")
-	require.NotContains(t, unescapeLog(sink.String()), "GET /metrics")
+	require.NotContains(t, unescapeLog(sink.String()), "path=/_health")
+	require.NotContains(t, unescapeLog(sink.String()), "path=/metrics")
 }
 
 func TestRouterIPAllowlist(t *testing.T) {
@@ -227,7 +230,7 @@ func TestRouterLogsServerErrors(t *testing.T) {
 	require.Eventually(t, func() bool {
 		logs := unescapeLog(sink.String())
 		return strings.Contains(logs, "level=ERROR") &&
-			strings.Contains(logs, "request failed") &&
+			strings.Contains(logs, "msg=request") &&
 			strings.Contains(logs, "status=500")
 	}, 2*time.Second, 10*time.Millisecond)
 }
